@@ -246,9 +246,9 @@ def _rollout_loss_fn(case, use_checkpoint, n_steps=N_STEPS):
   return loss
 
 
-def test_cam_se_trajectory_reverse(cam_case):
-  primals = _controls(cam_case, ("T", "horizontal_wind"))
-  loss = _rollout_loss_fn(cam_case, use_checkpoint=False)
+def test_cam_se_trajectory_reverse(cam_case_smooth):
+  primals = _controls(cam_case_smooth, ("T", "horizontal_wind"))
+  loss = _rollout_loss_fn(cam_case_smooth, use_checkpoint=False)
 
   grads = _be.grad(loss, argnums=(0, 1))(*primals)
   for g, name in zip(grads, ("T", "horizontal_wind")):
@@ -256,16 +256,17 @@ def test_cam_se_trajectory_reverse(cam_case):
     assert np.all(np.isfinite(host)), f"trajectory grad wrt {name} non-finite"
 
   # Forward/reverse consistency on the scalar loss: <grad, v> must equal
-  # the directional JVP. Measured: 6.2e-4 relative at 2 steps — the
-  # per-step ~2e-5 scan-consistency level compounds multiplicatively
-  # (about 30x through the second step's linearized propagator), not
-  # additively; expect roughly an order of magnitude per additional
-  # step when budgeting trajectory-gradient quality.
+  # the directional JVP. With the exact limiter the two passes linearize
+  # about primals that differ by round-off, its clip / redistribution
+  # switches flip between them, and the mismatch is branch noise: 2.6e-3
+  # to 2.8e-3 relative on CPU at 2 steps, 3e-4 to 1.5e-2 run to run on
+  # GPU. The straight-through limiter (LIMITER_TAU) removes those flips;
+  # measured 1e-11 to 1e-10 on CPU and GPU.
   tangents = scaled_tangents_like(primals, seed=11)
   _, tangent_out = _be.jvp(loss, primals, tangents)
   lhs = float(to_host(tangent_out))
   rhs = tree_dot(grads, tangents)
-  np.testing.assert_allclose(lhs, rhs, rtol=2e-3)
+  np.testing.assert_allclose(lhs, rhs, rtol=1e-8)
 
 
 def test_cam_se_trajectory_checkpoint_equivalent(cam_case):
