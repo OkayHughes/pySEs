@@ -17,7 +17,8 @@ of the eight physically-distinct sub-steps in an independent ``enable_*`` flag:
 8. ``enable_remap_tracers`` — vertically remap the tracers.
 
 Two further options are not sub-steps: ``enable_remap_filter`` (default
-``True``) controls the monotonicity filter inside the dynamics remap, and
+``False``, as in production) controls the monotonicity filter inside the
+dynamics remap, and
 ``remap_search_tau`` (default ``None``, Pa) turns on the straight-through
 crossing-aware derivative of the dynamics remap's cell search; when it is
 ``None`` the step uses ``timestep_config["remap_search_tau"]`` if present,
@@ -108,7 +109,7 @@ def advance_coupling_step_instrumented(state_in,
                                        enable_remap_dynamics=True,
                                        enable_tracer_transport=True,
                                        enable_remap_tracers=True,
-                                       enable_remap_filter=True,
+                                       enable_remap_filter=False,
                                        remap_search_tau=None):
   """Advance one physics timestep with independently togglable sub-steps.
 
