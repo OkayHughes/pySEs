@@ -1,13 +1,15 @@
+import numpy as np
 from .._config import get_backend as _get_backend
-from .model_state import project_dynamics, sum_dynamics_series, sum_consistency_struct
+from .model_state import project_dynamics, sum_dynamics_series, sum_consistency_struct, project_scalar_3d
 from .homme.explicit_terms import eval_explicit_tendency as eval_explicit_tendency_homme
 from .cam_se.explicit_terms import eval_explicit_tendency as eval_explicit_tendency_se
 from .cam_se.explicit_terms_theta import eval_explicit_tendency as eval_explicit_tendency_se_theta
 from .shallow_water_3d.explicit_terms import eval_explicit_tendency as eval_explicit_tendency_sw
 from .homme.implicit_terms import calc_implicit_update, advance_buoyancy_explicit
 from .homme.explicit_terms import correct_state
-from .hyperviscosity import eval_hypervis_terms, advance_sponge_layer
+from .hyperviscosity import eval_hypervis_terms, advance_sponge_layer, scalar_harmonic_3d
 from ..operations_2d.horizontal_grid import eval_cfl
+from ..mpi.global_communication import global_sum
 from .time_step import time_step_options, stability_info
 from functools import partial
 from frozendict import frozendict
@@ -142,6 +144,66 @@ def enforce_conservation(dynamics,
   return dynamics_conserve
 
 
+# Fraction of the measured hyperviscosity stability limit used as the
+# estimate for tensor hyperviscosity (eval_cfl_3d).
+HYPERVIS_SAFETY = 0.8
+
+
+def eval_tensor_hypervis_eigenvalue(h_grid, physics_config, dims, n_iter=200, seed=0):
+  """
+  Largest eigenvalue of the unit-coefficient tensor hyperviscosity operator.
+
+  Power iteration on ``B f = P L_V P L f`` -- the operator that
+  hyperviscosity applies to scalars, tracers and (component by component, in
+  Cartesian coordinates) the wind: ``L`` the weak Laplacian, ``L_V`` its
+  tensor form, ``P`` the DSS projection. ``B`` is self-adjoint and positive
+  semi-definite in the mass-weighted inner product, whose Rayleigh quotient
+  converges to the largest eigenvalue from below. An explicit Euler step of
+  ``nu * B`` is stable for ``dt < 2 / (nu * lambda_max)``.
+
+  The closed-form estimate of :func:`eval_cfl` (HOMME's tensorHV formula)
+  does not describe this operator: on quasi-uniform cubed spheres (ne8-ne60,
+  hypervis_scaling 3.2) it puts the limit 2.7x above the measured one,
+  whose eigenvector is grid-scale and sits at the cube corners.
+
+  Parameters
+  ----------
+  h_grid : SpectralElementGrid
+  physics_config : dict
+      Must contain ``"radius_earth"``.
+  dims : frozendict[str, int]
+  n_iter : int, optional
+      Power iterations (default 200: converged to 1e-3 at ne8-ne60).
+  seed : int, optional
+
+  Returns
+  -------
+  lambda_max : float
+      Largest eigenvalue (1/s per unit nu) of ``B``.
+  """
+  mass = h_grid["mass_matrix"][..., np.newaxis]
+  real = mass > 0.0                     # excludes zero-padded ghost elements
+
+  def apply(f):
+    lap = project_scalar_3d(jnp.where(real, scalar_harmonic_3d(f, h_grid, physics_config), 0.0),
+                            h_grid, dims)
+    bilap = scalar_harmonic_3d(lap, h_grid, physics_config, apply_tensor=True)
+    return project_scalar_3d(jnp.where(real, bilap, 0.0), h_grid, dims)
+
+  def norm(f):
+    return jnp.sqrt(global_sum(jnp.sum(mass * f * f)))
+  rng = np.random.default_rng(seed)
+  f = _be.array(rng.standard_normal(tuple(mass.shape)), elem_sharding_axis=0)
+  f = project_scalar_3d(jnp.where(real, f, 0.0), h_grid, dims)
+  f = f / norm(f)
+  lam = 0.0
+  for _ in range(n_iter):
+    g = apply(f)
+    lam = float(global_sum(jnp.sum(mass * f * g)))
+    f = g / norm(g)
+  return lam
+
+
 def eval_cfl_3d(h_grid,
                 physics_config,
                 diffusion_config,
@@ -151,7 +213,11 @@ def eval_cfl_3d(h_grid,
   Compute CFL-based stability time-step estimates for the 3-D dynamical core.
 
   Wraps :func:`eval_cfl` and appends a sponge-layer stability estimate when
-  ``"sponge_layer"`` is present in ``diffusion_config``.
+  ``"sponge_layer"`` is present in ``diffusion_config``. For tensor
+  hyperviscosity the hyperviscosity estimates are replaced by
+  ``HYPERVIS_SAFETY`` times the limit measured on the operator
+  (:func:`eval_tensor_hypervis_eigenvalue`); ``"dt_hypervis_tracer"`` is the
+  same estimate for the tracer coefficient ``nu_tracer``.
 
   Parameters
   ----------
@@ -173,10 +239,24 @@ def eval_cfl_3d(h_grid,
   cfl_info : dict[str, float]
       Stability time-step estimates including ``"dt_rk2_tracer"``,
       ``"dt_gravity_wave"``, ``"dt_hypervis_scalar"``, ``"dt_hypervis_vort"``,
-      ``"dt_hypervis_div"``, and ``"dt_sponge_layer"``.
+      ``"dt_hypervis_div"``, ``"dt_hypervis_tracer"`` and ``"dt_sponge_layer"``.
+      Each ``dt_hypervis_*`` is to be multiplied by the time stepper's
+      stability constant (2 for Euler).
   """
   cfl_info, grid_info = eval_cfl(h_grid, physics_config["radius_earth"], diffusion_config, dims, sphere=model in spherical_models)
   max_norm_jac_inv = grid_info["max_norm_jac_inv"]
+
+  def coeff(key):
+    return float(diffusion_config[key]) if key in diffusion_config.keys() else 1.0
+  nu, nu_d_mass, nu_div_fact = coeff("nu"), coeff("nu_d_mass"), coeff("nu_div_factor")
+  nu_tracer = coeff("nu_tracer") if "nu_tracer" in diffusion_config.keys() else nu_d_mass
+  if "tensor_hypervis" in diffusion_config.keys() and "disable_diffusion" not in diffusion_config.keys():
+    # Euler limit 2 / (nu lambda_max), so dt_hypervis = HYPERVIS_SAFETY / (nu lambda_max).
+    norm_hvis = eval_tensor_hypervis_eigenvalue(h_grid, physics_config, dims) / HYPERVIS_SAFETY
+    cfl_info["dt_hypervis_scalar"] = 1.0 / (nu_d_mass * norm_hvis)
+    cfl_info["dt_hypervis_vort"] = 1.0 / (nu * norm_hvis)
+    cfl_info["dt_hypervis_div"] = 1.0 / (nu_div_fact * nu * norm_hvis)
+  cfl_info["dt_hypervis_tracer"] = cfl_info["dt_hypervis_scalar"] * nu_d_mass / nu_tracer
 
   if "sponge_layer" in diffusion_config.keys():
     nu_top_max = jnp.max(diffusion_config["nu_ramp"]) * diffusion_config["nu_top"]
@@ -291,7 +371,16 @@ def init_timestep_config(dt_coupling,
   dt_sponge_layer = cfl_info["dt_sponge_layer"]
 
   # determine q_split
-  max_dt_scalar = tracer_S * dt_rk2_tracer
+  max_dt_advect = tracer_S * dt_rk2_tracer
+  max_dt_scalar = max_dt_advect
+  if "disable_diffusion" not in diffusion_config.keys():
+    # The tracer hyperviscosity is one explicit Euler step of the tracer step
+    # (advance_tracers_rk2 applies 3 dt / 2 in the last stage, weighted 2 / 3),
+    # with no subcycles: the tracer step must also respect its limit. Without
+    # this, ne30 at a 1800 s coupling step took 600 s tracer steps, 1.34x the
+    # limit; the limiter hid the resulting grid-scale growth at the cube corners.
+    max_dt_scalar = min(max_dt_scalar,
+                        stability_info[time_step_options.Euler] * cfl_info["dt_hypervis_tracer"])
   # we are assuming remap and tracer advection are done at the
   # same frequency!
   tracer_subcycle = max(int(dt_coupling / max_dt_scalar) + 1, tracer_steps_per_coupling_interval)
@@ -319,7 +408,8 @@ def init_timestep_config(dt_coupling,
   if print_cfl:
     print("CFL estimates:")
     # print(f"SSP preservation (120m/s) RKSSP euler step dt  < S * {rkssp_euler_stability}s")
-    print(f"Stability: advective (120m/s)   dt_tracer = {dt_tracer}s <  {max_dt_scalar}s")
+    print(f"Stability: advective (120m/s)   dt_tracer = {dt_tracer}s <  {max_dt_advect}s")
+    print(f"Stability: tracer hyperviscosity dt_tracer = {dt_tracer}s <  {max_dt_scalar}s")
     print(f"Stability: gravity wave(342m/s)   dt_dyn = {dt_dynamics}s  < {max_dt_dynamics}s")
     #  dt < S  1 / nu * norm_jac_inv_hypervis
     print(f"Stability: nu_d_mass  hyperviscosity dt = {dt_hypervis}s < {max_dt_hypervis_scalar}s")
