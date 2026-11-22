@@ -250,13 +250,26 @@ def eval_cfl_3d(h_grid,
     return float(diffusion_config[key]) if key in diffusion_config.keys() else 1.0
   nu, nu_d_mass, nu_div_fact = coeff("nu"), coeff("nu_d_mass"), coeff("nu_div_factor")
   nu_tracer = coeff("nu_tracer") if "nu_tracer" in diffusion_config.keys() else nu_d_mass
-  if "tensor_hypervis" in diffusion_config.keys() and "disable_diffusion" not in diffusion_config.keys():
+  tensor = "tensor_hypervis" in diffusion_config.keys()
+  if tensor and "disable_diffusion" not in diffusion_config.keys():
     # Euler limit 2 / (nu lambda_max), so dt_hypervis = HYPERVIS_SAFETY / (nu lambda_max).
     norm_hvis = eval_tensor_hypervis_eigenvalue(h_grid, physics_config, dims) / HYPERVIS_SAFETY
-    cfl_info["dt_hypervis_scalar"] = 1.0 / (nu_d_mass * norm_hvis)
-    cfl_info["dt_hypervis_vort"] = 1.0 / (nu * norm_hvis)
-    cfl_info["dt_hypervis_div"] = 1.0 / (nu_div_fact * nu * norm_hvis)
-  cfl_info["dt_hypervis_tracer"] = cfl_info["dt_hypervis_scalar"] * nu_d_mass / nu_tracer
+  else:
+    # eval_cfl's own operator norm, read off at unit coefficients.
+    unit = dict(diffusion_config, nu=1.0, nu_d_mass=1.0, nu_div_factor=1.0)
+    unit_info, _ = eval_cfl(h_grid, physics_config["radius_earth"], unit, dims,
+                            sphere=model in spherical_models)
+    norm_hvis = 1.0 / float(unit_info["dt_hypervis_scalar"])
+
+  def dt_for(c):
+    # A zero coefficient (e.g. nu_d_mass under diffusion_config_for_tracer_consist)
+    # switches that diffusion off: no limit.
+    return float("inf") if c == 0.0 else 1.0 / (c * norm_hvis)
+  if tensor and "disable_diffusion" not in diffusion_config.keys():
+    cfl_info["dt_hypervis_scalar"] = dt_for(nu_d_mass)
+    cfl_info["dt_hypervis_vort"] = dt_for(nu)
+    cfl_info["dt_hypervis_div"] = dt_for(nu_div_fact * nu)
+  cfl_info["dt_hypervis_tracer"] = dt_for(nu_tracer)
 
   if "sponge_layer" in diffusion_config.keys():
     nu_top_max = jnp.max(diffusion_config["nu_ramp"]) * diffusion_config["nu_top"]
