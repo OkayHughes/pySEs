@@ -26,7 +26,8 @@ surrogate whose every smoothed piece is monotone with derivative in [0, 1].
 
 Bounds (spec section 6): ``soft_reduce_*`` and ``calc_minmax(...,
 smooth_tau=...)`` keep exact values and split the derivative over ties with
-weights a 1-ulp change does not reshuffle (the exact split jumps).
+weights a 1-ulp change does not reshuffle (the exact split jumps); the
+derivative is a convex combination (nonnegative weights summing to one).
 
 Tests 5 and 7 (1-ulp stability of J v, trajectory-gradient growth) are at
 step level, in test_step_gradients.py.
@@ -41,7 +42,7 @@ from pyses.mesh_generation.periodic_plane import init_uniform_grid
 from pyses.operations_2d.limiters import (_clip_and_sum_exact, _default_tau_A, _softplus,
                                           clip_and_sum_limiter, full_limiter)
 from pyses.operations_2d.local_assembly import project_scalar
-from pyses.smoothing import soft_reduce_max
+from pyses.smoothing import soft_reduce_max, soft_reduce_min
 from pyses.tracer_transport.eulerian_spectral import calc_minmax
 
 from ...context import to_host
@@ -187,6 +188,19 @@ def test_soft_reduce_max_tie_split_is_ulp_stable():
   np.testing.assert_allclose(exact, [1.0, 0.0, 0.0, 0.0])
 
 
+@needs_ad
+@pytest.mark.parametrize("reduce", [soft_reduce_max, soft_reduce_min])
+def test_soft_reduce_weights_convex(reduce):
+  # Values spread over a few tau: differentiating the softmax weights would
+  # make some entries negative (L1 norm up to ~1.9 over 16 values).
+  rng = np.random.default_rng(31)
+  for spread in (0.3, 1.0, 3.0, 10.0):
+    x = device_wrapper(0.5 + spread * TAU * rng.random(16))
+    w = _host(_be.grad(lambda y: reduce(y, 0, TAU))(x))
+    assert w.min() >= 0.0, (spread, w.min())
+    np.testing.assert_allclose(w.sum(), 1.0, rtol=1e-12)
+
+
 @functools.lru_cache(maxsize=1)
 def _plane_grid():
   return init_uniform_grid(3, 3, 3)
@@ -227,6 +241,25 @@ def test_calc_minmax_soft_bounds_value_and_ulp_stability():
                for s in range(3))
   assert rel_change(TAU) < 1e-6
   assert rel_change(None) > 1e-3      # the exact split jumps at the plateau's ties
+
+
+@needs_ad
+def test_calc_minmax_soft_bounds_derivative_convex():
+  # All three reductions (element, shared nodes, element again) composed: a
+  # nonnegative cotangent pulls back to a nonnegative one with the same sum.
+  _, grid, dims = _bounds_inputs()
+  rng = np.random.default_rng(37)
+  shape = np.shape(to_host(grid["physical_coords"][:, :, :, 0]))
+  for spread in (0.3, 1.0, 3.0, 10.0):
+    q = 0.3 + spread * TAU * _host(project_scalar(device_wrapper(rng.random(shape)), grid, dims))
+    tracers = device_wrapper(q[np.newaxis, ..., np.newaxis])
+    out, pull = _be.vjp(lambda t: calc_minmax(t, grid, dims, smooth_tau=TAU), tracers)
+    for k in range(2):
+      ct = tuple(device_wrapper(rng.random(_host(o).shape) if i == k else np.zeros(_host(o).shape))
+                 for i, o in enumerate(out))
+      back = _host(pull(ct)[0])
+      assert back.min() >= 0.0, (spread, k, back.min())
+      np.testing.assert_allclose(back.sum(), _host(ct[k]).sum(), rtol=1e-12)
 
 
 @needs_ad

@@ -92,8 +92,8 @@ and the bounds take a soft tie split: their values are the exact min/max,
 their derivative is a softmax-weighted mean of the candidates,
 `Σ w x / Σ w` with `w = exp((x − max) / τ)` (written as
 `max + Σ w (x − max) / Σ w`, so ties contribute exact zeros), at all three
-reductions. The bound relaxation is left exact. `τ` is in mixing-ratio
-units (absolute, not relative to the bound range) and
+reductions. The weights are held constant under differentiation (see §5).
+The bound relaxation is left exact. `τ` is in mixing-ratio units (absolute, not relative to the bound range) and
 `τ_A = τ × mean(c)` by default.
 
 **The tangent.** Differentiating the table gives, cell by cell,
@@ -160,9 +160,17 @@ the neighbourhood values that nearly attain it.
   tangent. Flooring the rooms with the same softplus keeps
   `D ≥ ≈ τ ln 2 Σ c`, removes the guard, and makes conservation exact.
 
+* **Bound weights (after v2.1).** The bounds' weights `w = exp((x − max) / τ)`
+  were first differentiated along with `x`. That adds `w (x − x̄) / τ` to each
+  weight, again a swish: negative entries, and an absolute sum of up to 1.2
+  over 2 values and 1.9 over 16 instead of 1. In a 24 h moist (CAM-SE, ne8)
+  window the gradient of a water-vapour cost grew from 0.11 to 4e4 at
+  `τ = 1e−7`. `w` is now a constant (`stop_gradient`), so each reduction's
+  derivative is a convex combination, as §4 states.
+
 Rule for any future smoothed switch: never write `mask(x) · x`; use a
-monotone convex primitive (softplus), and add the switch to the
-non-expansiveness test.
+monotone convex primitive (softplus), stop the derivative of any averaging
+weights, and add the switch to the non-expansiveness test.
 
 ## 6. What the surrogate gradient is, and is not
 

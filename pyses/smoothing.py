@@ -40,9 +40,10 @@ def _expand(m, axes, ndim):
 def soft_reduce_max(x, axis, tau):
   """Value: exact ``max`` over ``axis``. Derivative: softmax-weighted mean.
 
-  The weights ``exp((x - max) / tau)`` split the derivative evenly over
-  values within ``tau`` of the maximum, so near-ties (which a 1-ulp change
-  can make or break) share it smoothly instead of switching the subgradient.
+  The weights ``exp((x - max) / tau)``, held constant under differentiation,
+  split the derivative evenly over values within ``tau`` of the maximum, so
+  near-ties (which a 1-ulp change can make or break) share it smoothly instead
+  of switching the subgradient.
   """
   axes = tuple(a % x.ndim for a in (axis if isinstance(axis, tuple) else (axis,)))
   m = jnp.max(x, axis=axis)
@@ -52,7 +53,11 @@ def soft_reduce_max(x, axis, tau):
   # the derivative would carry (x - mean) / tau with x - mean pure rounding
   # at ties, amplified by 1 / tau, and jvp and vjp would round it differently.
   delta = x - _expand(m_const, axes, x.ndim)
-  weight = jnp.exp(delta / tau)
+  # The weights are constants of the derivative, so it is a convex combination
+  # (nonnegative, summing to one). Differentiating them adds
+  # weight * (delta - mean) / tau: negative entries, an L1 norm of up to ~1.9
+  # over 16 values, and growth when thousands of reductions compose.
+  weight = _be.stop_gradient(jnp.exp(delta / tau))
   surrogate = m_const + jnp.sum(weight * delta, axis=axis) / jnp.sum(weight, axis=axis)
   return straight_through(m, surrogate)
 

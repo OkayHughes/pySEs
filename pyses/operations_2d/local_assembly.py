@@ -206,7 +206,7 @@ def minmax_scalar(f,
   smooth_tau : float or None, default=None
     Opt-in straight-through tie split (static): the value is the exact
     min/max, the derivative a softmax-weighted mean of the redundant copies,
-    weights ``exp((x - max) / smooth_tau)``. Exact ties (e.g. an element
+    weights ``exp((x - max) / smooth_tau)`` held constant. Exact ties (e.g. an element
     extremum on a shared edge, which is the same value in both elements) then
     split the derivative with weights that a 1-ulp change does not reshuffle.
     After the exact reduction every copy of a node holds the same extremum,
@@ -266,7 +266,8 @@ def minmax_scalar(f,
     # holds the same exact extremum, so x - extremum is exact and zero at ties.
     result_const = _be.stop_gradient(result)
     delta = scaled_f - result_const
-    weight = jnp.exp(delta / smooth_tau)
+    # Constant weights: the derivative is a convex combination of the copies.
+    weight = _be.stop_gradient(jnp.exp(delta / smooth_tau))
     surrogate = result_const + assemble(weight * delta, False) / assemble(weight, False)
     result = straight_through(result, surrogate)
   if do_sharding:
