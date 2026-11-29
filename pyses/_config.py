@@ -1480,6 +1480,12 @@ class TorchBackend:
         torch = self._torch
         from torch.utils._pytree import tree_flatten, tree_unflatten
 
+        # torch.set_default_device (see __init__) works through a torch
+        # function mode, which is not active inside an autograd.Function's
+        # forward, backward or jvp: tensors created there without an explicit
+        # device (jnp.ones(1), jnp.eye(n) in the solver or residual) would
+        # land on the CPU. Each method re-enters the backend device.
+        device = self._device
         x0 = self.np._coerce(x0)
         flat_theta, spec = tree_flatten(theta)
         flat_theta = [self.np._coerce(t) for t in flat_theta]
@@ -1500,8 +1506,9 @@ class TorchBackend:
         class _RootSolve(torch.autograd.Function):
             @staticmethod
             def forward(x0_, *flat_theta_):
-                theta_ = tree_unflatten(list(flat_theta_), spec)
-                return solver_fn(x0_, theta_)
+                with torch.device(device):
+                    theta_ = tree_unflatten(list(flat_theta_), spec)
+                    return solver_fn(x0_, theta_)
 
             @staticmethod
             def setup_context(ctx, inputs, output):
@@ -1510,33 +1517,35 @@ class TorchBackend:
 
             @staticmethod
             def backward(ctx, v):
-                *flat_theta_, x_star = ctx.saved_tensors
-                theta_ = tree_unflatten(list(flat_theta_), spec)
-                mv, rmv = _mv_rmv(x_star, theta_)
-                if linear_solve is None:
-                    w = cg_normal_equations(rmv, mv, v, maxiter)
-                else:
-                    w = linear_solve(rmv, v, x_star, theta_, True)
-                _, vjp_theta = torch.func.vjp(
-                    lambda th: residual_fn(x_star, th), theta_)
-                (theta_cot,) = vjp_theta(w)
-                flat_cot, _ = tree_flatten(theta_cot)
-                # x*'s cotangent w.r.t. the guess is zero (exact root).
-                return (None, *(-c for c in flat_cot))
+                with torch.device(device):
+                    *flat_theta_, x_star = ctx.saved_tensors
+                    theta_ = tree_unflatten(list(flat_theta_), spec)
+                    mv, rmv = _mv_rmv(x_star, theta_)
+                    if linear_solve is None:
+                        w = cg_normal_equations(rmv, mv, v, maxiter)
+                    else:
+                        w = linear_solve(rmv, v, x_star, theta_, True)
+                    _, vjp_theta = torch.func.vjp(
+                        lambda th: residual_fn(x_star, th), theta_)
+                    (theta_cot,) = vjp_theta(w)
+                    flat_cot, _ = tree_flatten(theta_cot)
+                    # x*'s cotangent w.r.t. the guess is zero (exact root).
+                    return (None, *(-c for c in flat_cot))
 
             @staticmethod
             def jvp(ctx, dx0, *flat_dtheta):
-                *flat_theta_, x_star = ctx.saved_for_forward
-                theta_ = tree_unflatten(list(flat_theta_), spec)
-                flat_dtheta = [torch.zeros_like(t) if dt is None else dt
-                               for t, dt in zip(flat_theta_, flat_dtheta)]
-                dtheta = tree_unflatten(flat_dtheta, spec)
-                _, b = torch.func.jvp(lambda th: residual_fn(x_star, th),
-                                      (theta_,), (dtheta,))
-                mv, rmv = _mv_rmv(x_star, theta_)
-                if linear_solve is None:
-                    return cg_normal_equations(mv, rmv, -b, maxiter)
-                return linear_solve(mv, -b, x_star, theta_, False)
+                with torch.device(device):
+                    *flat_theta_, x_star = ctx.saved_for_forward
+                    theta_ = tree_unflatten(list(flat_theta_), spec)
+                    flat_dtheta = [torch.zeros_like(t) if dt is None else dt
+                                   for t, dt in zip(flat_theta_, flat_dtheta)]
+                    dtheta = tree_unflatten(flat_dtheta, spec)
+                    _, b = torch.func.jvp(lambda th: residual_fn(x_star, th),
+                                          (theta_,), (dtheta,))
+                    mv, rmv = _mv_rmv(x_star, theta_)
+                    if linear_solve is None:
+                        return cg_normal_equations(mv, rmv, -b, maxiter)
+                    return linear_solve(mv, -b, x_star, theta_, False)
 
         return _RootSolve.apply(x0, *flat_theta)
 
