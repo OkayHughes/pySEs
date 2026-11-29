@@ -130,6 +130,49 @@ class Backend(Protocol):
     def scan(self, f: Callable, init, xs, reverse: bool = False, axis: int = 0):
         ...
 
+    def grad(self, func: Callable, argnums=0) -> Callable:
+        """Gradient of a scalar-valued ``func`` w.r.t. ``argnums`` (jax.grad
+        semantics). Raises NotImplementedError on backends without AD."""
+        ...
+
+    def jvp(self, func: Callable, primals: tuple, tangents: tuple) -> tuple:
+        """Forward-mode: ``(func(*primals), J @ tangents)`` (jax.jvp
+        semantics; primals/tangents are matching pytree tuples)."""
+        ...
+
+    def vjp(self, func: Callable, *primals) -> tuple:
+        """Reverse-mode: ``(func(*primals), vjp_fn)`` where
+        ``vjp_fn(cotangent)`` returns one cotangent per primal (jax.vjp
+        semantics)."""
+        ...
+
+    def stop_gradient(self, x):
+        """``x`` treated as a constant by differentiation (identity on
+        backends without AD)."""
+        ...
+
+    def checkpoint(self, func: Callable) -> Callable:
+        """Rematerialize ``func``'s forward pass during the backward sweep
+        instead of storing residuals; best-effort per backend, always
+        value- and gradient-preserving."""
+        ...
+
+    def root_solve(self, residual_fn: Callable, solver_fn: Callable, x0,
+                   theta, linear_solve: Callable | None = None,
+                   maxiter: int = 50):
+        """Return ``x*`` with ``residual_fn(x*, theta) = 0``, computed by the
+        opaque ``solver_fn(x0, theta)`` and differentiated via the implicit
+        function theorem instead of through the solver's iterations. See
+        pyses/implicit_diff.py for the full contract; backends without AD
+        just run the solver."""
+        ...
+
+    def fixed_point_solve(self, T: Callable, solver_fn: Callable, x0, theta,
+                          linear_solve: Callable | None = None,
+                          maxiter: int = 50):
+        """``root_solve`` sugar for the residual ``T(x, theta) - x``."""
+        ...
+
     def shard_map(self, func: Callable, *args, **kwargs) -> Callable:
         ...
 
@@ -268,6 +311,40 @@ class NumpyBackend:
         else:
             stacked = np.stack(ys, axis=axis)
         return carry, stacked
+
+    # --- differentiation ---
+    # The numpy backend has no AD; the gradient test suite uses it only as
+    # the finite-difference oracle. ``stop_gradient``/``checkpoint`` keep
+    # identity semantics so backend-agnostic model code can call them
+    # unconditionally.
+
+    _NO_AD_MSG = ("The numpy backend does not support automatic "
+                  "differentiation; run under PYSES_BACKEND=jax or "
+                  "PYSES_BACKEND=torch.")
+
+    def grad(self, func, argnums=0):
+        raise NotImplementedError(self._NO_AD_MSG)
+
+    def jvp(self, func, primals, tangents):
+        raise NotImplementedError(self._NO_AD_MSG)
+
+    def vjp(self, func, *primals):
+        raise NotImplementedError(self._NO_AD_MSG)
+
+    def stop_gradient(self, x):
+        return x
+
+    def checkpoint(self, func):
+        return func
+
+    def root_solve(self, residual_fn, solver_fn, x0, theta,
+                   linear_solve=None, maxiter=50):
+        # No AD: the primal is just the solver output.
+        return solver_fn(x0, theta)
+
+    def fixed_point_solve(self, T, solver_fn, x0, theta,
+                          linear_solve=None, maxiter=50):
+        return solver_fn(x0, theta)
 
     def shard_map(self, func, *_, **__):
         return func
@@ -510,6 +587,92 @@ class JaxBackend:
             ys = jax.tree_util.tree_map(lambda a: self.np.moveaxis(a, 0, axis), ys)
         return carry, ys
 
+    # --- differentiation ---
+
+    def grad(self, func, argnums=0):
+        return self._jax.grad(func, argnums=argnums)
+
+    def jvp(self, func, primals, tangents):
+        return self._jax.jvp(func, tuple(primals), tuple(tangents))
+
+    def vjp(self, func, *primals):
+        return self._jax.vjp(func, *primals)
+
+    def stop_gradient(self, x):
+        return self._jax.lax.stop_gradient(x)
+
+    def checkpoint(self, func):
+        return self._jax.checkpoint(func)
+
+    def root_solve(self, residual_fn, solver_fn, x0, theta,
+                   linear_solve=None, maxiter=50):
+        # Implicit differentiation of a solver output (see
+        # pyses/implicit_diff.py for the math and contract). The rule is a
+        # custom_jvp that is structurally linear in the incoming tangents,
+        # so reverse mode falls out of JAX's linearize-then-transpose: the
+        # IFT linear solve is wrapped in lax.custom_linear_solve, whose
+        # registered transpose swaps in the adjoint solve.
+        from .implicit_diff import cg_normal_equations
+        jax = self._jax
+
+        @jax.custom_jvp
+        def _root(x0_, theta_):
+            return solver_fn(x0_, theta_)
+
+        @_root.defjvp
+        def _root_jvp(primals, tangents):
+            x0_, theta_ = primals
+            _, dtheta = tangents  # an exact root is independent of the guess
+            x_star = solver_fn(x0_, theta_)
+
+            def res_x(x):
+                return residual_fn(x, theta_)
+
+            def mv(u):
+                return jax.jvp(res_x, (x_star,), (u,))[1]
+
+            vjp_res_x = jax.vjp(res_x, x_star)[1]
+
+            def rmv(u):
+                return vjp_res_x(u)[0]
+
+            _, b = jax.jvp(lambda th: residual_fn(x_star, th),
+                           (theta_,), (dtheta,))
+            if linear_solve is None:
+                # CG's coefficients depend on the rhs, so its graph is not
+                # structurally linear in b; custom_linear_solve registers
+                # the transpose solve so reverse mode works anyway. (The CG
+                # iteration is a Python-unrolled loop — callables staged
+                # through custom_linear_solve must be free of lax.scan/
+                # while_loop, which do not survive this composition.)
+                def _solve(_mv, rhs):
+                    return cg_normal_equations(mv, rmv, rhs, maxiter)
+
+                def _transpose_solve(_vm, rhs):
+                    return cg_normal_equations(rmv, mv, rhs, maxiter)
+                dx = jax.lax.custom_linear_solve(
+                    mv, -b, solve=_solve, transpose_solve=_transpose_solve)
+            else:
+                # A structured solver is direct: its graph is structurally
+                # linear in rhs (band/factor data comes only from primal
+                # values), so JAX's plain linearize-then-transpose handles
+                # reverse mode and no custom_linear_solve wrapper is
+                # needed. The transpose flag is therefore never exercised
+                # on this backend (the torch backend calls it). Contract:
+                # the solver must be built from transposable ops — pure
+                # arithmetic and unrolled loops, no lax.scan/while_loop,
+                # whose transpose is unsupported in this position.
+                dx = linear_solve(mv, -b, x_star, theta_, False)
+            return x_star, dx
+
+        return _root(x0, theta)
+
+    def fixed_point_solve(self, T, solver_fn, x0, theta,
+                          linear_solve=None, maxiter=50):
+        return self.root_solve(lambda x, th: T(x, th) - x, solver_fn, x0,
+                               theta, linear_solve=linear_solve,
+                               maxiter=maxiter)
+
     def shard_map(self, func, *args, **kwargs):
         return self._jax.shard_map(func, *args, **kwargs)
 
@@ -634,6 +797,109 @@ class JaxBackend:
 # ---------------------------------------------------------------------------
 # PyTorch backend
 # ---------------------------------------------------------------------------
+
+def _make_scatter_amax(torch):
+    """Custom autograd.Function for the scatter-max in TorchBackend._scatter.
+
+    torch's native ``index_reduce_`` has no forward-mode AD rule (so
+    ``torch.func.jvp`` through the minmax DSS raises), and its backward
+    saves its own *output* to identify the reduction winners — the backend
+    returns that tensor (through a reshape view), so any later in-place
+    update in model code bumps the saved version and kills reverse mode.
+    This Function supplies both derivative rules itself and saves only
+    *inputs*, recomputing the reduction inside the derivative passes: the
+    primal computation is unchanged, and the output is free for downstream
+    reuse. Derivatives split evenly among exact-tie winners (a valid
+    subgradient; jax may pick a different valid convention at exact ties).
+    Winner identification by exact equality is sound because the output
+    holds one of the candidate values verbatim (no arithmetic).
+    """
+
+    def _winners(arr_flat, index, src):
+        out = arr_flat.clone()
+        out.index_reduce_(0, index, src, reduce="amax", include_self=True)
+        arr_win = arr_flat == out
+        src_win = src == out.index_select(0, index)
+        # count >= 1 for every slot (the output equals some candidate);
+        # clamp only guards NaN inputs from turning into divide-by-zero.
+        count = arr_win.to(arr_flat.dtype).index_add(
+            0, index, src_win.to(arr_flat.dtype)).clamp_min(1.0)
+        return arr_win, src_win, count
+
+    class _ScatterAmax(torch.autograd.Function):
+
+        @staticmethod
+        def forward(arr_flat, index, src):
+            result = arr_flat.clone()
+            result.index_reduce_(0, index, src, reduce="amax",
+                                 include_self=True)
+            return result
+
+        @staticmethod
+        def vmap(info, in_dims, arr_flat, index, src):
+            # The scatter runs over dim 0, so the auto-generated rule
+            # (which batches dim 0) cannot be used. Fold the batch into
+            # the scatter axis instead: offset each batch member's
+            # indices by b * n and scatter once over (B * n). Calling
+            # apply() on the folded tensors keeps the custom derivative
+            # rules in force under the enclosing transform.
+            batch = info.batch_size
+            arr_bdim, idx_bdim, src_bdim = in_dims
+            if arr_bdim is None:
+                arr_b = arr_flat.unsqueeze(0).expand(
+                    batch, *arr_flat.shape)
+            else:
+                arr_b = arr_flat.movedim(arr_bdim, 0)
+            if src_bdim is None:
+                src_b = src.unsqueeze(0).expand(batch, *src.shape)
+            else:
+                src_b = src.movedim(src_bdim, 0)
+            if idx_bdim is None:
+                idx_b = index.unsqueeze(0).expand(batch, *index.shape)
+            else:
+                idx_b = index.movedim(idx_bdim, 0)
+            n = arr_b.shape[1]
+            offsets = torch.arange(
+                batch, device=index.device).view(batch, 1) * n
+            flat_idx = (idx_b + offsets).reshape(-1)
+            arr2 = arr_b.reshape(batch * n, *arr_b.shape[2:])
+            src2 = src_b.reshape(batch * src_b.shape[1], *src_b.shape[2:])
+            out = _ScatterAmax.apply(arr2, flat_idx, src2)
+            return out.reshape(batch, n, *arr_b.shape[2:]), 0
+
+        @staticmethod
+        def setup_context(ctx, inputs, output):
+            ctx.save_for_backward(*inputs)
+            ctx.save_for_forward(*inputs)
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            arr_flat, index, src = ctx.saved_tensors
+            arr_win, src_win, count = _winners(arr_flat, index, src)
+            scaled = grad_out / count
+            grad_arr = torch.where(arr_win, scaled,
+                                   torch.zeros_like(scaled))
+            grad_src = torch.where(src_win, scaled.index_select(0, index),
+                                   torch.zeros_like(src))
+            return grad_arr, None, grad_src
+
+        @staticmethod
+        def jvp(ctx, d_arr, d_index, d_src):
+            del d_index  # integer indices carry no tangent
+            arr_flat, index, src = ctx.saved_for_forward
+            arr_win, src_win, count = _winners(arr_flat, index, src)
+            if d_arr is None:
+                d_arr = torch.zeros_like(arr_flat)
+            if d_src is None:
+                d_src = torch.zeros_like(src)
+            num = torch.where(arr_win, d_arr, torch.zeros_like(d_arr))
+            num = num.index_add(
+                0, index, torch.where(src_win, d_src,
+                                      torch.zeros_like(d_src)))
+            return num / count
+
+    return _ScatterAmax
+
 
 def _install_torch_numpy_compat(torch, device):
     """
@@ -946,6 +1212,7 @@ class TorchBackend:
         _install_torch_numpy_compat(torch, device)
 
         self.np = _TorchNamespace(torch, device)
+        self._scatter_amax = _make_scatter_amax(torch)
 
         # --- distributed bootstrap (multi-process only) ---
         if do_mpi_communication:
@@ -1153,6 +1420,141 @@ class TorchBackend:
             stacked = self.np.stack(ys, axis=axis)
         return carry, stacked
 
+    # --- differentiation (torch.func functional transforms) ---
+
+    def _coerce_tree(self, x):
+        # torch.func only differentiates tensors, so numpy leaves must be
+        # coerced at the boundary (jax converts them implicitly).
+        from torch.utils._pytree import tree_map
+        return tree_map(self.np._coerce, x)
+
+    def grad(self, func, argnums=0):
+        g = self._torch.func.grad(func, argnums=argnums)
+
+        @functools.wraps(func)
+        def wrapped(*args, **kwargs):
+            return g(*self._coerce_tree(args), **self._coerce_tree(kwargs))
+        return wrapped
+
+    def jvp(self, func, primals, tangents):
+        return self._torch.func.jvp(func, self._coerce_tree(tuple(primals)),
+                                    self._coerce_tree(tuple(tangents)))
+
+    def vjp(self, func, *primals):
+        return self._torch.func.vjp(func, *self._coerce_tree(primals))
+
+    def stop_gradient(self, x):
+        # detach is the stop_gradient that composes with torch.func
+        # transforms; mapped over pytrees for jax.lax.stop_gradient parity.
+        from torch.utils._pytree import tree_map
+        torch = self._torch
+        return tree_map(lambda t: t.detach() if torch.is_tensor(t) else t, x)
+
+    def checkpoint(self, func):
+        # Non-reentrant torch.utils.checkpoint rematerializes under the
+        # classic autograd tape, but torch.func transforms reject its
+        # saved-tensor hooks ("don't yet support saved tensor hooks",
+        # torch 2.12). Inside a torch.func transform we therefore run the
+        # function unmaterialized — gradients stay correct, only the memory
+        # saving is deferred until torch supports the composition.
+        from torch.utils.checkpoint import checkpoint as _torch_checkpoint
+        torch = self._torch
+
+        @functools.wraps(func)
+        def wrapped(*args, **kwargs):
+            if torch._C._are_functorch_transforms_active():
+                return func(*args, **kwargs)
+            return _torch_checkpoint(func, *args, use_reentrant=False, **kwargs)
+        return wrapped
+
+    def root_solve(self, residual_fn, solver_fn, x0, theta,
+                   linear_solve=None, maxiter=50):
+        # Implicit differentiation of a solver output (see
+        # pyses/implicit_diff.py for the math and contract), as an
+        # autograd.Function in the new setup_context style so it composes
+        # with torch.func: backward carries the IFT adjoint solve, the jvp
+        # staticmethod the forward-mode tangent solve. theta is flattened
+        # to tensor leaves at the boundary because autograd.Function takes
+        # flat arguments.
+        from .implicit_diff import cg_normal_equations
+        torch = self._torch
+        from torch.utils._pytree import tree_flatten, tree_unflatten
+
+        # torch.set_default_device (see __init__) works through a torch
+        # function mode, which is not active inside an autograd.Function's
+        # forward, backward or jvp: tensors created there without an explicit
+        # device (jnp.ones(1), jnp.eye(n) in the solver or residual) would
+        # land on the CPU. Each method re-enters the backend device.
+        device = self._device
+        x0 = self.np._coerce(x0)
+        flat_theta, spec = tree_flatten(theta)
+        flat_theta = [self.np._coerce(t) for t in flat_theta]
+
+        def _mv_rmv(x_star, theta_):
+            def res_x(x):
+                return residual_fn(x, theta_)
+
+            def mv(u):
+                return torch.func.jvp(res_x, (x_star,), (u,))[1]
+
+            vjp_res_x = torch.func.vjp(res_x, x_star)[1]
+
+            def rmv(u):
+                return vjp_res_x(u)[0]
+            return mv, rmv
+
+        class _RootSolve(torch.autograd.Function):
+            @staticmethod
+            def forward(x0_, *flat_theta_):
+                with torch.device(device):
+                    theta_ = tree_unflatten(list(flat_theta_), spec)
+                    return solver_fn(x0_, theta_)
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                ctx.save_for_backward(*inputs[1:], output)
+                ctx.save_for_forward(*inputs[1:], output)
+
+            @staticmethod
+            def backward(ctx, v):
+                with torch.device(device):
+                    *flat_theta_, x_star = ctx.saved_tensors
+                    theta_ = tree_unflatten(list(flat_theta_), spec)
+                    mv, rmv = _mv_rmv(x_star, theta_)
+                    if linear_solve is None:
+                        w = cg_normal_equations(rmv, mv, v, maxiter)
+                    else:
+                        w = linear_solve(rmv, v, x_star, theta_, True)
+                    _, vjp_theta = torch.func.vjp(
+                        lambda th: residual_fn(x_star, th), theta_)
+                    (theta_cot,) = vjp_theta(w)
+                    flat_cot, _ = tree_flatten(theta_cot)
+                    # x*'s cotangent w.r.t. the guess is zero (exact root).
+                    return (None, *(-c for c in flat_cot))
+
+            @staticmethod
+            def jvp(ctx, dx0, *flat_dtheta):
+                with torch.device(device):
+                    *flat_theta_, x_star = ctx.saved_for_forward
+                    theta_ = tree_unflatten(list(flat_theta_), spec)
+                    flat_dtheta = [torch.zeros_like(t) if dt is None else dt
+                                   for t, dt in zip(flat_theta_, flat_dtheta)]
+                    dtheta = tree_unflatten(flat_dtheta, spec)
+                    _, b = torch.func.jvp(lambda th: residual_fn(x_star, th),
+                                          (theta_,), (dtheta,))
+                    mv, rmv = _mv_rmv(x_star, theta_)
+                    if linear_solve is None:
+                        return cg_normal_equations(mv, rmv, -b, maxiter)
+                    return linear_solve(mv, -b, x_star, theta_, False)
+
+        return _RootSolve.apply(x0, *flat_theta)
+
+    def fixed_point_solve(self, T, solver_fn, x0, theta,
+                          linear_solve=None, maxiter=50):
+        return self.root_solve(lambda x, th: T(x, th) - x, solver_fn, x0,
+                               theta, linear_solve=linear_solve,
+                               maxiter=maxiter)
+
     def shard_map(self, func, *_, **__):
         return func
 
@@ -1175,11 +1577,14 @@ class TorchBackend:
         flat = flat.reshape(-1).to(torch.long)
         arr_flat = arr.reshape((flat_lead,) + trailing)
         src = vals.reshape((-1,) + trailing)
-        result = arr_flat.clone()
         if reduce == "sum":
+            result = arr_flat.clone()
             result.index_add_(0, flat, src)
         else:
-            result.index_reduce_(0, flat, src, reduce=reduce, include_self=True)
+            # amax goes through the custom Function (see _make_scatter_amax)
+            # so it is forward- and reverse-differentiable and its backward
+            # does not save the (caller-visible, mutation-prone) output.
+            result = self._scatter_amax.apply(arr_flat, flat, src)
         return result.reshape(arr.shape)
 
     def index_get(self, arr, idx):

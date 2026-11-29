@@ -16,6 +16,15 @@ of the eight physically-distinct sub-steps in an independent ``enable_*`` flag:
 7. ``enable_tracer_transport`` — advect the tracers.
 8. ``enable_remap_tracers`` — vertically remap the tracers.
 
+Two further options are not sub-steps: ``enable_remap_filter`` (default
+``False``, as in production) controls the monotonicity filter inside the
+dynamics remap, and
+``remap_search_tau`` (default ``None``, Pa) turns on the straight-through
+crossing-aware derivative of the dynamics remap's cell search; when it is
+``None`` the step uses ``timestep_config["remap_search_tau"]`` if present,
+exactly as the production step does.  Both exist for
+gradient studies; the defaults reproduce production.
+
 All flags default to ``True``; with every flag enabled the routine is a
 faithful reproduction of :func:`advance_coupling_step` and returns identical
 results for the same model configuration (this is the property exercised by
@@ -32,6 +41,12 @@ consistency fluxes:
 * The hyperviscosity and sponge sub-steps act on the freshly-advanced state but
   are gated independently, so they remain togglable whether or not the
   adiabatic advance ran.
+* With ``enable_hyperviscosity=False`` on a config that carries neither
+  ``d_mass_tracer`` nor ``disable_diffusion``, the tracer solver is handed a
+  config copy marked ``disable_diffusion`` so its fallback branch (which the
+  missing hypervis-consistency struct forces) takes the neutral ones-scale
+  path instead of KeyError-ing — making the hyperviscosity toggle a standalone
+  ablation even with tracer transport enabled.
 """
 
 from functools import partial
@@ -69,10 +84,13 @@ _ENABLE_FLAGS = (
     "enable_remap_dynamics",
     "enable_tracer_transport",
     "enable_remap_tracers",
+    "enable_remap_filter",
 )
+_REMAP_OPTIONS = ("remap_search_tau",)
 
 
-@partial(jit, static_argnames=["model", "dims", "timestep_config", *_ENABLE_FLAGS])
+@partial(jit, static_argnames=["model", "dims", "timestep_config", *_ENABLE_FLAGS,
+                               *_REMAP_OPTIONS])
 def advance_coupling_step_instrumented(state_in,
                                        h_grid,
                                        v_grid,
@@ -90,7 +108,9 @@ def advance_coupling_step_instrumented(state_in,
                                        enable_hyperviscosity=True,
                                        enable_remap_dynamics=True,
                                        enable_tracer_transport=True,
-                                       enable_remap_tracers=True):
+                                       enable_remap_tracers=True,
+                                       enable_remap_filter=False,
+                                       remap_search_tau=None):
   """Advance one physics timestep with independently togglable sub-steps.
 
   See the module docstring for the meaning of each ``enable_*`` flag. With all
@@ -98,6 +118,10 @@ def advance_coupling_step_instrumented(state_in,
 advance_coupling_step` exactly. Arguments otherwise mirror that function.
   """
   physics_dynamics_coupling = timestep_config["physics_dynamics_coupling"]
+  advance_in_theta_d = (model in cam_se_models and model not in cam_se_stable_models
+                        and timestep_config.get("cam_se_dynamics_form", "theta_d") == "theta_d")
+  search_tau = (remap_search_tau if remap_search_tau is not None
+                else timestep_config.get("remap_search_tau"))
   do_remap = v_grid["hybrid_a_m"].shape[0] > 1
 
   dynamics_state = state_in["dynamics"]
@@ -132,7 +156,9 @@ advance_coupling_step` exactly. Arguments otherwise mirror that function.
                                       v_grid,
                                       physics_config,
                                       len(v_grid["hybrid_b_m"]),
-                                      model)
+                                      model,
+                                      remap_filter=enable_remap_filter,
+                                      smooth_search_tau=search_tau)
     tracer_consist_init = {"d_mass_init": 1.0 * dynamics_state["d_mass"]}
     # (1) physics forcing of dynamics variables (dribble).
     if dribble_dynamics and physics_forcing is not None and enable_physics_dynamics_forcing:
@@ -162,7 +188,7 @@ advance_coupling_step` exactly. Arguments otherwise mirror that function.
           dry_air_species = None
         # Advance in the _stable (theta_d) variant, then restore the T-based
         # interface — identical to the production step.
-        if model in cam_se_models and model not in cam_se_stable_models:
+        if advance_in_theta_d:
           dynamics_state, step_model = se_T_to_theta_d_d_mass(
               dynamics_state, v_grid, physics_config, model)
         else:
@@ -180,7 +206,7 @@ advance_coupling_step` exactly. Arguments otherwise mirror that function.
               moisture_species=moisture_species, dry_air_species=dry_air_species)
         else:
           raise ValueError("Unknown dynamics timestep type")
-        if model in cam_se_models and model not in cam_se_stable_models:
+        if advance_in_theta_d:
           dynamics_next, _ = se_theta_d_d_mass_to_T(
               dynamics_next, v_grid, physics_config, step_model)
           dynamics_state, _ = se_theta_d_d_mass_to_T(
@@ -236,13 +262,28 @@ advance_coupling_step` exactly. Arguments otherwise mirror that function.
     tracer_consist_init["d_mass_end"] = 1.0 * dynamics_state["d_mass"]
     # (7) tracer transport.
     if enable_tracer_transport:
+      tracer_diffusion_config = diffusion_config
+      if (not enable_hyperviscosity
+          and "d_mass_tracer" not in diffusion_config
+          and "disable_diffusion" not in diffusion_config):
+        # Production's invariant: the tracer solver receives a None
+        # hypervis-consistency struct only alongside a config carrying
+        # ``d_mass_tracer`` or ``disable_diffusion`` (its fallback branch
+        # reads one of them). Ablating hyperviscosity breaks that
+        # invariant, so hand the tracer solver a copy marked
+        # ``disable_diffusion``: it then takes the neutral ones-scale
+        # path, and tracer hyperviscosity is already skipped by the
+        # struct-is-None guard — exactly "hyperviscosity is the
+        # identity" semantics.
+        tracer_diffusion_config = dict(diffusion_config)
+        tracer_diffusion_config["disable_diffusion"] = True
       tracer_state = advance_tracers(tracer_state,
                                      tracer_consist_dyn_total,
                                      tracer_consist_init,
                                      h_grid,
                                      dims,
                                      physics_config,
-                                     diffusion_config,
+                                     tracer_diffusion_config,
                                      timestep_config,
                                      model,
                                      tracer_consist_hypervis=tracer_consist_visc_total)

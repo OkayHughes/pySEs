@@ -3,7 +3,121 @@ _be = _get_backend()
 jnp = _be.np
 
 
-def clip_and_sum_limiter(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass):
+def _default_tau_A(smooth_tau, mass_matrix, d_mass):
+  # A (the redistributed mass) has units of q times scaled mass, so its
+  # switch width is tau times a typical scaled mass.
+  return smooth_tau * jnp.mean(mass_matrix) * jnp.mean(d_mass)
+
+
+def clip_and_sum_limiter(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass,
+                         smooth_tau=None, smooth_tau_A=None):
+  """
+  Apply a clip-and-redistribute limiter to tracer mass tendencies.
+
+  With ``smooth_tau=None`` (default) this is exactly
+  :func:`_clip_and_sum_exact`. With ``smooth_tau`` set (mixing-ratio units),
+  the value is still the exact limiter's (up to one rounding), but the
+  derivative is taken from :func:`_clip_and_sum_surrogate`, whose clip and
+  redistribution switches are softplus-smoothed over ``smooth_tau``
+  (``smooth_tau_A`` for the redistribution direction; default
+  ``smooth_tau`` times a typical scaled mass), every piece monotone with
+  derivative in [0, 1] so the tangent stays non-expansive. This is a category-C
+  straight-through remedy (docs/ad_hardening_strategy.md §3): the exact
+  limiter's tangent switches at equalities the model manufactures, so it is
+  only defined to roundoff-selected one-sided derivatives. Both arguments
+  must be static under jit.
+
+  Parameters and returns are those of :func:`_clip_and_sum_exact`.
+  """
+  exact = _clip_and_sum_exact(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass)
+  if smooth_tau is None:
+    return exact
+  from ..smoothing import straight_through
+  tau_A = (smooth_tau_A if smooth_tau_A is not None
+           else _default_tau_A(smooth_tau, mass_matrix, d_mass))
+  surrogate = _clip_and_sum_surrogate(tracer_mass_tend, mass_matrix, tracer_min, tracer_max,
+                                      d_mass, smooth_tau, tau_A)
+  return straight_through(exact, surrogate)
+
+
+def _softplus(x, tau):
+  """tau * log(1 + exp(x / tau)), overflow-free: -> x for x >> tau, -> tau exp(x / tau)
+  for x << -tau. Monotone and convex, derivative sigmoid(x / tau) in (0, 1)."""
+  return tau * jnp.logaddexp(jnp.zeros_like(x), x / tau)
+
+
+def _relaxed_bounds(q, c, tracer_min, tracer_max):
+  """Scaled-mass sums and the bounds relaxed to the element mean, exactly as in
+  the exact limiter (a generic kink, left exact in the surrogate)."""
+  csum = jnp.sum(c, axis=(1, 2))
+  qsum = jnp.sum(q * c, axis=(1, 2))
+  qmin = jnp.where(qsum < tracer_min * csum, qsum / csum, tracer_min)[:, jnp.newaxis, jnp.newaxis, :]
+  qmax = jnp.where(qsum > tracer_max * csum, qsum / csum, tracer_max)[:, jnp.newaxis, jnp.newaxis, :]
+  return csum, qmin, qmax
+
+
+def _surrogate_pass(q, c, csum, qmin, qmax, tau, tau_A):
+  """One smoothed clip-and-redistribute pass (v2.1: softplus throughout).
+
+  Every smoothed piece is monotone with derivative in [0, 1], like the exact
+  clip, so the surrogate tangent is non-expansive and any number of limiter
+  applications composes to something bounded. (v1 wrote the clip as
+  ``sigmoid((q - qmax) / tau) * (q - qmax)``, a swish whose derivative
+  ranges over [-0.10, 1.10]: it expanded by up to 10% per application and
+  exploded over long windows. Mask times value is a swish; use softplus.)
+  See docs/limiter_surrogate.md for the derivation.
+
+  * clip: excess = softplus(q - qmax), deficit = softplus(qmin - q),
+    q1 = q - excess + deficit, so dq1/dq = 1 - s1 - s2 in [0, 1);
+  * redistribution direction: A = A_plus - A_minus exactly, with
+    A_plus = softplus(A, tau_A), A_minus = softplus(-A, tau_A), each sent
+    through its own channel;
+  * receiver weights: the room to each bound, floored smoothly,
+    room_up = softplus(qmax - q1), room_dn = softplus(q1 - qmin). The floor
+    keeps the channel denominators D >= ~ tau ln2 sum(c) on plateaus, where
+    the exact rooms (and v2's D) are roundoff and the leaked softplus mass in
+    A_plus, A_minus would otherwise be divided by ~0. No guard is needed, and
+    mass is conserved exactly: each channel's weights sum to one. The price:
+    a clipped cell sits exactly at room = 0 (the receive / do-not-receive
+    switch) and gets weight ~ tau ln2, so far from every other switch the
+    tangent differs from the exact one by O(tau / room) (~1e-8 at
+    tau = 1e-8).
+
+  A comes from ``add``, q1 from ``excess``/``deficit``, and both channels from
+  the ``room_*`` used in ``D_*``: conservation rests on these couplings.
+  """
+  excess = _softplus(q - qmax, tau)                    # >= 0, ~ relu(q - qmax)
+  deficit = _softplus(qmin - q, tau)                   # >= 0, ~ relu(qmin - q)
+  add = (excess - deficit) * c                         # signed mass removed per cell
+  q1 = q - excess + deficit
+  A = jnp.sum(add, axis=(1, 2))
+  A_plus = _softplus(A, tau_A)                         # softplus(x) - softplus(-x) == x
+  A_minus = _softplus(-A, tau_A)
+  room_up = _softplus(qmax - q1, tau)                  # receivers of positive excess
+  room_dn = _softplus(q1 - qmin, tau)                  # receivers of a deficit
+  D_plus = jnp.sum(room_up * c, axis=(1, 2))           # >= ~ tau ln2 csum > 0
+  D_minus = jnp.sum(room_dn * c, axis=(1, 2))
+  w_plus = (A_plus / D_plus)[:, jnp.newaxis, jnp.newaxis, :]
+  w_minus = (A_minus / D_minus)[:, jnp.newaxis, jnp.newaxis, :]
+  return q1 + w_plus * room_up - w_minus * room_dn
+
+
+def _clip_and_sum_surrogate(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass,
+                            tau, tau_A):
+  """
+  Smooth twin of :func:`_clip_and_sum_exact`, used only on the tangent path
+  of :func:`clip_and_sum_limiter` (never with the flag off): one
+  :func:`_surrogate_pass`. Within ``tau`` of a bound (``tau_A`` of A = 0)
+  the clip and redistribution-direction switches are softplus-smoothed;
+  farther away the surrogate tangent equals the exact one.
+  """
+  c = mass_matrix[:, :, :, jnp.newaxis] * d_mass                  # scaled mass
+  q = tracer_mass_tend / d_mass
+  csum, qmin, qmax = _relaxed_bounds(q, c, tracer_min, tracer_max)
+  return _surrogate_pass(q, c, csum, qmin, qmax, tau, tau_A) * d_mass
+
+
+def _clip_and_sum_exact(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass):
   """
   Apply a clip-and-redistribute limiter to tracer mass tendencies.
 
@@ -80,7 +194,47 @@ def clip_and_sum_limiter(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, 
   return tracer_mass_tend_out
 
 
-def full_limiter(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass, tol_limiter=1e-10):
+def full_limiter(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass, tol_limiter=1e-10,
+                 smooth_tau=None, smooth_tau_A=None):
+  """
+  Apply an iterative mass-conservative limiter to tracer mass tendencies.
+
+  ``smooth_tau``/``smooth_tau_A`` as in :func:`clip_and_sum_limiter`: value of
+  :func:`_full_limiter_exact`, derivative of :func:`_full_limiter_surrogate`.
+  Other parameters and returns are those of :func:`_full_limiter_exact`.
+  """
+  exact = _full_limiter_exact(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass,
+                              tol_limiter=tol_limiter)
+  if smooth_tau is None:
+    return exact
+  from ..smoothing import straight_through
+  tau_A = (smooth_tau_A if smooth_tau_A is not None
+           else _default_tau_A(smooth_tau, mass_matrix, d_mass))
+  surrogate = _full_limiter_surrogate(tracer_mass_tend, mass_matrix, tracer_min, tracer_max,
+                                      d_mass, smooth_tau, tau_A)
+  return straight_through(exact, surrogate)
+
+
+def _full_limiter_surrogate(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass,
+                            tau, tau_A):
+  """
+  Smooth twin of :func:`_full_limiter_exact` (tangent path only): the
+  monotone :func:`_surrogate_pass` iterated ``npt^2 - 1`` times against the
+  same relaxed bounds. Each pass is non-expansive, so the composition is.
+  (Its redistribution follows the clip-and-sum pattern, room-weighted,
+  rather than the full limiter's uniform increment.)
+  """
+  npt = tracer_mass_tend.shape[1]
+  c = mass_matrix[:, :, :, jnp.newaxis] * d_mass
+  q = tracer_mass_tend / d_mass
+  csum, qmin, qmax = _relaxed_bounds(q, c, tracer_min, tracer_max)
+  for iter_idx in range(npt * npt - 1):
+    q = _surrogate_pass(q, c, csum, qmin, qmax, tau, tau_A)
+  return q * d_mass
+
+
+def _full_limiter_exact(tracer_mass_tend, mass_matrix, tracer_min, tracer_max, d_mass,
+                        tol_limiter=1e-10):
   """
   Apply an iterative mass-conservative limiter to tracer mass tendencies.
 

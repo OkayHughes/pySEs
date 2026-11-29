@@ -325,6 +325,21 @@ def wrap_dynamics(horizontal_wind,
   return state
 
 
+def _layer_midlevel_dry_pressure(d_mass, v_grid):
+  """Mid-level dry pressure of the layers as they are: p_top + cumsum(d_mass).
+
+  The T <-> theta_d conversions must use the actual layer pressures, the same
+  ones the theta_d dynamics uses for its Exner function
+  (``cam_se/explicit_terms_theta.py``). Between remaps the levels float, and
+  the hybrid-coordinate formula ``A_k p0 + B_k ps`` gives the pressures of
+  the reference levels instead. On reference levels the two agree to
+  round-off.
+  """
+  p_top = v_grid["hybrid_a_i"][0] * v_grid["reference_surface_mass"]
+  p_int = _cam_se_thermo.eval_interface_pressure(d_mass, p_top)
+  return _cam_se_thermo.eval_midlevel_pressure(p_int)
+
+
 @partial(jit, static_argnames=["model"])
 def se_T_to_theta_d_d_mass(dynamics, v_grid, physics_config, model):
   """Re-express a CAM-SE dynamics dict in the cam_se_stable variant.
@@ -373,8 +388,7 @@ def se_T_to_theta_d_d_mass(dynamics, v_grid, physics_config, model):
       downstream ``advance_dynamics_*`` call.
   """
   d_mass = dynamics["d_mass"]
-  surface_mass = d_mass_to_surface_mass(d_mass, v_grid)
-  p_mid = surface_mass_to_midlevel_mass(surface_mass, v_grid)
+  p_mid = _layer_midlevel_dry_pressure(d_mass, v_grid)
   exner = _cam_se_thermo.eval_exner_function(p_mid,
                                              physics_config["Rgas"],
                                              physics_config["cp"],
@@ -417,8 +431,7 @@ def se_theta_d_d_mass_to_T(dynamics, v_grid, physics_config, model):
       that model identifier.
   """
   d_mass = dynamics["d_mass"]
-  surface_mass = d_mass_to_surface_mass(d_mass, v_grid)
-  p_mid = surface_mass_to_midlevel_mass(surface_mass, v_grid)
+  p_mid = _layer_midlevel_dry_pressure(d_mass, v_grid)
   exner = _cam_se_thermo.eval_exner_function(p_mid,
                                              physics_config["Rgas"],
                                              physics_config["cp"],
@@ -951,13 +964,15 @@ def dynamics_to_surface_mass(state_in,
   return jnp.sum(state_in["d_mass"], axis=-1) + v_grid["hybrid_a_i"][0] * v_grid["reference_surface_mass"]
 
 
-@partial(jit, static_argnames=["num_lev", "model"])
+@partial(jit, static_argnames=["num_lev", "model", "remap_filter", "smooth_search_tau"])
 def remap_dynamics(dynamics_in,
                    static_forcing,
                    v_grid,
                    physics_config,
                    num_lev,
-                   model):
+                   model,
+                   remap_filter=False,
+                   smooth_search_tau=None):
   """
   Vertically remap all dynamics fields to the reference hybrid-coordinate levels.
 
@@ -994,6 +1009,21 @@ def remap_dynamics(dynamics_in,
       Model identifier; selects thermodynamic variable and non-hydrostatic
       handling.  Static JIT argument, so the convert / no-convert branch is
       decided at trace time.
+  remap_filter : bool, optional
+      Apply the Zerroukat--Allen monotonicity filter (HOMME
+      ``vert_remap_q_alg = 0``) to the dynamics fields.  Default ``False``,
+      the unfiltered remap (HOMME's ``remap1_nofilter``).  The filter's
+      positivity branches (interface values clamped at zero, the
+      ``rhs <= 0`` and ``peaks_min < tiny`` triggers) are meant for tracers:
+      on the signed fields (winds, and the geopotential and vertical-velocity
+      increments) they degrade the remap, and the filter also flattens
+      smooth extrema.  Without the projection of the state onto the
+      continuous space it also amplifies round-off differences between
+      copies of shared nodes until the winds are discontinuous across element
+      edges and mass is no longer conserved.
+  smooth_search_tau : float or None, optional
+      Straight-through derivative temperature (Pa) for the cell search; see
+      :func:`zerroukat_remap`.  Default ``None``.
 
   Returns
   -------
@@ -1034,7 +1064,15 @@ def remap_dynamics(dynamics_in,
                      d_phi, dw], axis=-1)
   else:
     Qdp = jnp.stack([u_model, v_model, thermo_model], axis=-1)
-  Qdp_out = zerroukat_remap(Qdp, dynamics_in["d_mass"], d_mass_ref, num_lev, filter=True)
+  # The dynamics remap is unfiltered by default (see remap_filter above);
+  # remap_filter=True restores the Zerroukat--Allen filter.  smooth_search_tau
+  # (Pa) gives the cell search a straight-through crossing-aware derivative;
+  # it is needed whenever model interfaces sit on reference interfaces (e.g.
+  # an atmosphere at rest), where the frozen search's derivative flips with
+  # round-off.  Choose it well above the interface offsets and well below the
+  # thinnest layer.
+  Qdp_out = zerroukat_remap(Qdp, dynamics_in["d_mass"], d_mass_ref, num_lev,
+                            filter=remap_filter, smooth_search_tau=smooth_search_tau)
   u_remap = jnp.stack((Qdp_out[:, :, :, :, 0] / d_mass_ref,
                        Qdp_out[:, :, :, :, 1] / d_mass_ref), axis=-1)
   # thermo stays mass-weighted on the reference grid (theta * d_mass_ref)
