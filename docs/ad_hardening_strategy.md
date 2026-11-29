@@ -216,10 +216,12 @@ a whole cluster of Tier-4 kinks); gradients become exact at the solver's
 converged point rather than "gradient of an approximate solver"; and the
 deferred tolerance-based early exit (`:262-264`) becomes legal, because a
 `while_loop` under `root_solve` no longer needs to be reverse-differentiated.
-Rollout is flag-gated (`use_implicit_diff`, default off) with an equivalence
+Rollout was flag-gated (`use_implicit_diff`, default off) with an equivalence
 test against differentiate-through-unrolled on well-converged states, using
 the paper's Theorem-1 bound (Jacobian error is O(iterate error)) to set
-tolerances.
+tolerances. Implicit differentiation is now the default
+(`use_implicit_diff=True`); pass `False` to differentiate through the
+unrolled sweeps.
 
 Later candidates once the primitive exists: the remap Thomas solve (linear
 custom-transpose VJP, cheap tape win), and — if gradients through

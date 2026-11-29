@@ -372,7 +372,7 @@ def calc_implicit_update(dt_implicit,
                          v_grid,
                          physics_config,
                          model,
-                         use_implicit_diff=False,
+                         use_implicit_diff=True,
                          max_itercount=5):
   """Solve the DIRK stage equation for ``(phi_np1, w_np1)``.
 
@@ -387,11 +387,14 @@ def calc_implicit_update(dt_implicit,
   ``lax.while_loop`` and is left for a follow-up (legal under
   ``use_implicit_diff=True``, where the solver is opaque to AD).
 
-  With ``use_implicit_diff=True`` the identical Newton sweep runs inside
-  ``_be.root_solve``: the primal output is unchanged, but derivatives come
-  from the implicit function theorem — one adjoint (or tangent)
-  tridiagonal solve with the analytic DIRK Jacobian at the solution —
-  instead of differentiating through the taped sweeps and line searches.
+  With ``use_implicit_diff=True`` (the default) the identical Newton sweep
+  runs inside ``_be.root_solve``: the primal output is unchanged, but
+  derivatives come from the implicit function theorem — one adjoint (or
+  tangent) tridiagonal solve with the analytic DIRK Jacobian at the
+  solution — instead of differentiating through the taped sweeps and line
+  searches. ``use_implicit_diff=False`` differentiates through the unrolled
+  sweeps instead: the derivative of the truncated solver rather than of the
+  converged solution.
   """
   gravity = physics_config["gravity"]
   # max_itercount: fixed Newton budget (HOMME's default is 5). Exposed so
