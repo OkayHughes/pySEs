@@ -46,8 +46,9 @@ def project_scalar_sparse(f,
     Scalar field to project
   grid : `SpectralElementGrid`
     Spectral element grid struct that contains coordinate and metric data.
-  scaled: `bool`, default=True
-    Should f be scaled by the mass matrix before being summed?
+  matrix : sparse matrix
+    Conforming grid: the coincidence (off-diagonal DSS) matrix. Non-conforming
+    grid: ``P_h`` from :func:`init_mortar_projection_matrix`.
 
   Notes
   -----
@@ -64,6 +65,9 @@ def project_scalar_sparse(f,
   f_cont
       The globally continous scalar closest in norm to f.
   """
+  if "mortar" in grid:
+    # on a non-conforming grid `matrix` is P_h itself, from init_mortar_projection_matrix
+    return (matrix @ f.flatten()).reshape(f.shape)
   vals_scaled = f * grid["mass_matrix"]
   ret = vals_scaled + (matrix @ (vals_scaled).flatten()).reshape(f.shape)
   return ret * grid["mass_matrix_denominator"]
@@ -122,12 +126,16 @@ def project_scalar_wrapper(f,
   * When using weak operators (i.e. in hyperviscosity),
   the resulting values are already scaled by the mass matrix.
   * This routine is allowed to depend on wrapper_type.
+  * On a non-conforming grid (``"mortar" in grid``) this is the W-orthogonal
+    projector ``S (S^T W S)^-1 S^T W`` of :func:`project_scalar_mortar`.
 
   Returns
   -------
   f_cont
       The globally continous scalar closest in norm to f.
   """
+  if "mortar" in grid:
+    return project_scalar_mortar(f, grid)
   (data, rows, cols) = grid["assembly_triple"]
   shape = f.shape
 
@@ -151,6 +159,100 @@ def project_scalar_wrapper(f,
     relevant_data = _be.index_get(scaled_f, (cols[0], cols[1], cols[2]))
     scaled_f = _be.index_add(scaled_f, (rows[0], rows[1], rows[2]), relevant_data)
   return scaled_f * grid["mass_matrix_denominator"]
+
+
+def project_scalar_mortar(f,
+                          grid):
+  """
+  W-orthogonal projection onto the constrained space of a non-conforming grid.
+
+  Computes ``P_h f = S (S^T W S)^-1 S^T W f``, where ``S`` maps global
+  unconstrained DOFs to element-local nodes (a constrained node takes the
+  master edge polynomial's value). ``S^T W S`` is diagonal except on the
+  interface DOFs Gamma, where its inverse is the dense ``gamma_mass_inv``.
+  See ``docs/mortar_amr_handoff.md`` sections 2.4 and 4.
+
+  Parameters
+  ----------
+  f : `Array[tuple[elem_idx, gll_idx, gll_idx], Float]`
+      Scalar field to project.
+  grid : `SpectralElementGrid`
+      Non-conforming grid (``"mortar" in grid``).
+
+  Returns
+  -------
+  f_cont : `Array[tuple[elem_idx, gll_idx, gll_idx], Float]`
+      ``P_h f``: idempotent, W-self-adjoint, mass preserving, ``P_h 1 = 1``.
+
+  Notes
+  -----
+  Processor-local only: sharding and MPI are refused when the grid is built.
+  """
+  mortar = grid["mortar"]
+  (_, rows, cols) = grid["assembly_triple"]
+  slave_idx = tuple(mortar["slave_idx"])
+  master_idx = tuple(mortar["master_idx"])
+  weights = mortar["interp_weights"]
+  # S^T W f: slave residuals move onto the master edge's nodes, then the
+  # coincident unconstrained copies are summed as in conforming DSS
+  r = f * grid["mass_matrix"]
+  slave_r = _be.index_get(r, slave_idx)
+  r = _be.index_add(r, master_idx, weights * slave_r[:, None])
+  r = r * (1.0 - mortar["slave_mask"])
+  r = _be.index_add(r, (rows[0], rows[1], rows[2]), _be.index_get(r, (cols[0], cols[1], cols[2])))
+  # (S^T W S)^-1: diagonal off Gamma (the denominator is 0 on Gamma copies and
+  # on constrained nodes), dense on Gamma
+  y = r * grid["mass_matrix_denominator"]
+  y_gamma = mortar["gamma_mass_inv"] @ _be.index_get(r, tuple(mortar["gamma_idx"]))
+  y = _be.index_add(y, tuple(mortar["gamma_copy_idx"]), _be.index_get(y_gamma, (mortar["gamma_copy_dof"],)))
+  # S: constrained nodes take the master edge polynomial's value
+  y = _be.index_add(y, slave_idx, jnp.sum(weights * _be.index_get(y, master_idx), axis=-1))
+  return y
+
+
+def init_mortar_projection_matrix(grid):
+  """
+  Explicit sparse ``P_h`` of a non-conforming grid, built on the host.
+
+  *For tests only.* Composes the same steps as :func:`project_scalar_mortar`
+  as sparse matrices acting on flattened element-local arrays.
+
+  Parameters
+  ----------
+  grid : `SpectralElementGrid`
+      Non-conforming grid; arrays may be on the device.
+
+  Returns
+  -------
+  scipy.sparse.csr_array, shape (N, N)
+      ``P_h`` with ``N = nelem * npt * npt``.
+  """
+  from scipy.sparse import csr_array, diags, identity
+  unwrap = _be.unwrap
+  W = np.asarray(unwrap(grid["mass_matrix"]))
+  shape = W.shape
+  n = W.size
+  flat = lambda idx: np.ravel_multi_index(tuple(np.asarray(unwrap(a)) for a in idx), shape)
+  mortar = grid["mortar"]
+  weights = np.asarray(unwrap(mortar["interp_weights"]))
+  s_flat = flat(mortar["slave_idx"])
+  m_flat = flat(mortar["master_idx"])
+  # slave -> master scatter (S^T step) and master -> slave gather (S step)
+  T = csr_array((weights.ravel(), (m_flat.ravel(), np.repeat(s_flat, weights.shape[1]))), shape=(n, n))
+  keep = diags(1.0 - np.asarray(unwrap(mortar["slave_mask"])).ravel())
+  (_, rows, cols) = grid["assembly_triple"]
+  A = csr_array((np.ones(len(rows[0])), (flat(rows), flat(cols))), shape=(n, n))
+  g_idx = flat(mortar["gamma_idx"])
+  c_idx = flat(mortar["gamma_copy_idx"])
+  c_dof = np.asarray(unwrap(mortar["gamma_copy_dof"]))
+  n_gamma = g_idx.size
+  select = csr_array((np.ones(n_gamma), (np.arange(n_gamma), g_idx)), shape=(n_gamma, n))
+  spread = csr_array((np.ones(c_idx.size), (c_idx, c_dof)), shape=(n, n_gamma))
+  inv = diags(np.asarray(unwrap(grid["mass_matrix_denominator"])).ravel()) + \
+      spread @ csr_array(np.asarray(unwrap(mortar["gamma_mass_inv"]))) @ select
+  eye = identity(n, format="csr")
+  restrict = (eye + A) @ keep @ (eye + T) @ diags(W.ravel())
+  return csr_array((eye + T.T) @ inv @ restrict)
 
 
 @shard_map_extract
@@ -218,13 +320,21 @@ def minmax_scalar(f,
   * When using weak operators (i.e. in hyperviscosity),
   the resulting values are already scaled by the mass matrix.
   * This routine is allowed to depend on wrapper_type.
+  * On a non-conforming grid the reduction runs over ``minmax_triple``: all
+    geometric coincidences plus one node pair per position across each hanging
+    edge. That reaches every neighbour only for **element-wise constant**
+    inputs, which is all ``calc_minmax`` passes; it is not a general
+    min/max over coincident values.
 
   Returns
   -------
   f_cont
       The globally continous scalar closest in norm to f.
   """
-  (data, rows, cols) = grid["assembly_triple"]
+  if "mortar" in grid:
+    (data, rows, cols) = grid["mortar"]["minmax_triple"]
+  else:
+    (data, rows, cols) = grid["assembly_triple"]
   shape = f.shape
   if max:
     scaled_f = 1.0 * f
