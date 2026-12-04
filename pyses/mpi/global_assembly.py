@@ -245,6 +245,8 @@ def _project_scalar_stub(fs_global,
   `se_grid.init_assembly_global` and `se_grid.init_assembly_local` for how to generate
   ("triples_send", "triples_receive"), and "assembly_triple", respectively.
   """
+  if any("mortar" in g for g in grids):
+    raise NotImplementedError("_project_scalar_stub does not support non-conforming (mortar) grids.")
 
   buffers = []
   data_scaled = []
@@ -314,6 +316,8 @@ def project_scalar_global(fs_in,
     Raises any error that can be raised by exchange_buffers_mpi function.
 
   """
+  if "mortar" in grid:
+    raise NotImplementedError("project_scalar_global does not support non-conforming (mortar) grids: the interface mass solve is global. Sharding and MPI are out of scope for mortar refinement.")
   scale = grid["mass_matrix"][:, :, :, np.newaxis]
 
   if two_d:

@@ -11,6 +11,7 @@ from ..mesh_generation.bilinear_utils import eval_bilinear_mapping
 from ..mpi.global_communication import global_max, global_min
 from .tensor_hyperviscosity import eval_hypervis_tensor, symmetric_eigh_2x2
 from ..mesh_generation.spectral import init_spectral
+from ..mesh_generation.mortar_tables import init_mortar_tables
 from math import floor
 _be = _get_backend()
 device_wrapper = _be.array
@@ -61,6 +62,28 @@ def reorder_parallel_axis(var, element_reordering=None, wrapped=use_wrapper):
   return var_out
 
 
+def _wrap_mortar_tables(tables, wrapper):
+  """
+  Move the NumPy mortar tables onto the device.
+
+  Index arrays (and lists of them) become int64 arrays; everything else
+  takes the backend's default float type.
+  """
+  out = {}
+  for key, val in tables.items():
+    if isinstance(val, tuple):          # (data, rows, cols) triple
+      out[key] = (wrapper(val[0]),
+                  [wrapper(arr, dtype=jnp.int64) for arr in val[1]],
+                  [wrapper(arr, dtype=jnp.int64) for arr in val[2]])
+    elif isinstance(val, list):
+      out[key] = [wrapper(arr, dtype=jnp.int64) for arr in val]
+    elif np.issubdtype(np.asarray(val).dtype, np.integer):
+      out[key] = wrapper(val, dtype=jnp.int64)
+    else:
+      out[key] = wrapper(val)
+  return out
+
+
 def init_spectral_element_grid(latlon,
                                gll_to_sphere_jacobian,
                                gll_to_sphere_jacobian_inv,
@@ -71,7 +94,8 @@ def init_spectral_element_grid(latlon,
                                inv_mass_mat,
                                vert_redundancy_gll_flat,
                                element_reordering=None,
-                               wrapped=use_wrapper):
+                               wrapped=use_wrapper,
+                               mortar_topology=None):
   """
   Assemble a ``SpectralElementGrid`` dict from mesh metric data computed
   during mesh generation.
@@ -106,6 +130,14 @@ def init_spectral_element_grid(latlon,
   wrapped : `bool`, default=use_wrapper
       If ``True``, arrays are moved onto the configured device
       (GPU / JAX shards) before being stored in the grid struct.
+  mortar_topology : `dict`, optional
+      Hanging-edge topology from
+      :func:`pyses.mesh_generation.mortar_tables.init_mortar_topology`.
+      When given, the grid gets a ``"mortar"`` entry (see
+      ``docs/mortar_amr_handoff.md``, section 4), ``assembly_triple`` covers
+      unconstrained nodes only, and ``mass_matrix_denominator`` is rebuilt
+      from the local mass; ``mass_mat``, ``inv_mass_mat`` and
+      ``vert_redundancy_gll_flat`` are then ignored.
 
   Returns
   -------
@@ -140,14 +172,19 @@ def init_spectral_element_grid(latlon,
 
   spectrals = init_spectral(npt)
 
-  assembly_triple = init_assembly_local(vert_redundancy_gll_flat)
-
   met_inv = np.einsum("fijgs, fijhs->fijgh",
                       gll_to_sphere_jacobian_inv,
                       gll_to_sphere_jacobian_inv)
   mass_matrix = (metdet *
                  spectrals["gll_weights"][np.newaxis, :, np.newaxis] *
                  spectrals["gll_weights"][np.newaxis, np.newaxis, :])
+  if mortar_topology is None:
+    assembly_triple = init_assembly_local(vert_redundancy_gll_flat)
+  else:
+    if element_reordering is not None:
+      raise NotImplementedError("element reordering is not supported on non-conforming (mortar) grids")
+    mortar_tables, vert_redundancy_gll_flat, inv_mass_mat = init_mortar_tables(mortar_topology, mass_matrix)
+    assembly_triple = init_assembly_local(vert_redundancy_gll_flat)
   viscosity_tensor, hypervis_scaling = eval_hypervis_tensor(met_inv, gll_to_sphere_jacobian)
   ghost_mask = np.ones_like(mass_matrix)
   ret = {"physical_coords": reorder_wrapper(latlon),
@@ -167,6 +204,8 @@ def init_spectral_element_grid(latlon,
                              [wrapper(arr, dtype=jnp.int64) for arr in assembly_triple[2]]),
          "hypervis_scaling": wrapper(hypervis_scaling),
          "ghost_mask": reorder_wrapper(ghost_mask)}
+  if mortar_topology is not None:
+    ret["mortar"] = _wrap_mortar_tables(mortar_tables, wrapper)
   if not wrapped:
     ret["vertex_redundancy"] = vert_redundancy_gll_flat
   metdet = ret["metric_determinant"]
@@ -459,6 +498,8 @@ def shard_grid(grid,
   (``num_jax_devices > 1``).  For MPI parallelism, use
   ``make_grid_mpi_ready`` instead.
   """
+  if "mortar" in grid:
+    raise NotImplementedError("shard_grid does not support non-conforming (mortar) grids: the interface mass solve is global. Sharding and MPI are out of scope for mortar refinement.")
   if not DEBUG and do_mpi_communication:
     raise NotImplementedError("Sharding with MPI parallelism is not tested.")
 
@@ -602,6 +643,8 @@ def make_grid_mpi_ready(grid, dims, proc_idx, decomp=None, wrapped=use_wrapper):
       If called with both MPI communication and multi-device
       JAX sharding enabled outside of debug mode.
   """
+  if "mortar" in grid:
+    raise NotImplementedError("make_grid_mpi_ready does not support non-conforming (mortar) grids: the interface mass solve is global. Sharding and MPI are out of scope for mortar refinement.")
   if not DEBUG and num_jax_devices > 1:
     raise NotImplementedError("Sharding with MPI parallelism is not tested.")
 

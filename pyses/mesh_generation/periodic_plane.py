@@ -141,7 +141,8 @@ def metric_terms_to_grid(physical_coords,
                          vert_redundancy_gll,
                          npt,
                          calc_smooth_tensor=False,
-                         wrapped=use_wrapper):
+                         wrapped=use_wrapper,
+                         mortar_topology=None):
   """
     Collate individual coordinate mappings into into global SpectralElementGrid
     on a periodic plane.
@@ -160,6 +161,11 @@ def metric_terms_to_grid(physical_coords,
       Flag that determines whether returned grid
       will use accelerator framework arrays
       or numpy arrays.
+  mortar_topology: `dict`, optional
+      Hanging-edge topology from ``mortar_tables.init_mortar_topology``;
+      passed to ``init_spectral_element_grid``. When given,
+      `vert_redundancy_gll` must list coincidences among unconstrained
+      nodes only.
 
   Notes
   --------
@@ -206,7 +212,8 @@ def metric_terms_to_grid(physical_coords,
                                           mass_mat,
                                           inv_mass_mat,
                                           vert_red_flat,
-                                          wrapped=wrapped)
+                                          wrapped=wrapped,
+                                          mortar_topology=mortar_topology)
   if wrapped and do_sharding:
     grid = shard_grid(grid, dims)
   if calc_smooth_tensor:

@@ -108,7 +108,36 @@ def eval_metric_terms_elem_local(latlon_corners,
       Jacobian of the Cartesian-to-sphere coordinate change.
   """
   cart_corners = unit_sphere_to_cart_coords(latlon_corners)
+  return eval_metric_terms_elem_local_cart(cart_corners, npt)
 
+
+def eval_metric_terms_elem_local_cart(cart_corners,
+                                      npt):
+  """
+  Element-local metric terms from Cartesian element corners.
+
+  The corners are mapped bilinearly to the GLL nodes in Cartesian space and
+  the result is projected radially onto the unit sphere. The corners are
+  **not** re-normalized first, so a child element whose corners are the
+  parent's (un-normalized) bilinear map evaluated at a sub-square has exactly
+  the parent's map restricted to that sub-square (isoparametric refinement).
+
+  Parameters
+  ----------
+  cart_corners : Array[tuple[elem_idx, vert_idx, 3], Float]
+      Cartesian corners in pyses vertex ordering; any nonzero length.
+  npt : int
+      Number of GLL points per element edge.
+
+  Returns
+  -------
+  gll_latlon : Array[tuple[elem_idx, gll_idx, gll_idx, 2], Float]
+      Spherical coordinates ``(lat, lon)`` of each GLL node.
+  gll_to_cart_jacobian : Array[tuple[elem_idx, gll_idx, gll_idx, 3, 2], Float]
+      Jacobian of the bilinear reference-to-Cartesian mapping.
+  cart_to_sphere_jacobian : Array[tuple[elem_idx, gll_idx, gll_idx, 2, 3], Float]
+      Jacobian of the Cartesian-to-sphere coordinate change.
+  """
   cart_points_3d, gll_to_cart_jacobian = mesh_to_cart_bilinear(cart_corners, npt)
   norm_cart = np.linalg.norm(cart_points_3d, axis=-1)
   gll_xyz = cart_points_3d / norm_cart[:, :, :, np.newaxis]
