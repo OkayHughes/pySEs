@@ -144,12 +144,85 @@ def horizontal_divergence(u,
   -----
   One typically uses `se_grid.create_spectral_element_grid` to create
   the `grid` argument.
+  On a non-conforming grid (``"mortar" in grid``) the hanging-edge
+  correction of :func:`mortar_flux_correction` is added.
   """
   u_contra = 1.0 / a * grid["metric_determinant"][:, :, :, np.newaxis] * physical_to_contravariant(u, grid)
   du_da = gll_matvec(grid["derivative_matrix"], u_contra[..., 0], axis=-2)
   du_db = gll_matvec(grid["derivative_matrix"], u_contra[..., 1], axis=-1)
   div = grid["recip_metric_determinant"][:, :, :] * (du_da + du_db)
+  if "mortar" in grid:
+    div = div + mortar_flux_correction(u_contra, grid) / grid["mass_matrix"]
   return div
+
+
+def _normal_flux(u_contra, idx, axis, sign):
+  """
+  Outward normal flux at the nodes of a set of element edges.
+
+  Parameters
+  ----------
+  u_contra : `Array[tuple[elem_idx, gll_idx, gll_idx, alpha_beta], Float]`
+      ``J`` times the contravariant components.
+  idx : list of three `Array[tuple[edge_idx, gll_idx], Int]`
+      Edge nodes ``[elem, i, j]``.
+  axis : `Array[tuple[edge_idx], Int]`
+      Contravariant component normal to each edge.
+  sign : `Array[tuple[edge_idx], Float]`
+      Outward sign of that component on each edge.
+
+  Returns
+  -------
+  `Array[tuple[edge_idx, gll_idx], Float]`
+  """
+  flux = _be.index_get(u_contra, tuple(idx))
+  normal = jnp.where(axis[:, None] == 0, flux[..., 0], flux[..., 1])
+  return sign[:, None] * normal
+
+
+def mortar_flux_correction(u_contra,
+                           grid):
+  """
+  Hanging-edge flux correction for the strong-form divergence.
+
+  On each hanging edge, replaces the GLL boundary flux on both sides with the
+  exact integral of the **master** side's flux polynomial, so that the
+  discrete divergence theorem
+  ``<f, div u>_W + <u, grad f>_W = 0`` holds for every ``f`` in the
+  constrained space (handoff section 2.5).
+
+  Parameters
+  ----------
+  u_contra : `Array[tuple[elem_idx, gll_idx, gll_idx, alpha_beta], Float]`
+      ``(1 / a) J A^-1 u``: the quantity ``horizontal_divergence`` differentiates.
+  grid : `SpectralElementGrid`
+      Non-conforming grid (``"mortar" in grid``).
+
+  Returns
+  -------
+  `Array[tuple[elem_idx, gll_idx, gll_idx], Float]`
+      ``W delta``; divide by ``grid["mass_matrix"]`` and add to the divergence.
+
+  Notes
+  -----
+  Master edge nodes receive ``(A1 - diag(w)) Fout_m``; slave edge nodes receive
+  ``-C Fout_m - w Fout_s``, where ``Fout`` is the outward nodal flux, ``A1``
+  the exact 1-D mass matrix and ``C`` the exact mixed mass matrix between the
+  slave's and the master's edge bases. Corner nodes on two edges get both
+  contributions. The pointwise divergence is second-order accurate at hanging
+  edge nodes for ``npt = 4`` (one order below the element's own).
+  """
+  mortar = grid["mortar"]
+  w = grid["gll_weights"]
+  flux_master = _normal_flux(u_contra, mortar["fc_master_idx"], mortar["fc_master_axis"], mortar["fc_master_sign"])
+  flux_slave = _normal_flux(u_contra, mortar["fc_slave_idx"], mortar["fc_slave_axis"], mortar["fc_slave_sign"])
+  master_term = jnp.einsum("jk,ek->ej", mortar["fc_A1_minus_w"], flux_master)
+  flux_master_at_slave = _be.index_get(flux_master, (mortar["fc_slave_master"],))
+  slave_term = -jnp.einsum("ejk,ek->ej", mortar["fc_C"], flux_master_at_slave) - w[None, :] * flux_slave
+  correction = jnp.zeros_like(u_contra[..., 0])
+  correction = _be.index_add(correction, tuple(mortar["fc_master_idx"]), master_term)
+  correction = _be.index_add(correction, tuple(mortar["fc_slave_idx"]), slave_term)
+  return correction
 
 
 @jit

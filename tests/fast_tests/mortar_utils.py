@@ -90,3 +90,62 @@ def to_reference(f, elem_map, ref):
 def from_reference(f, elem_map):
   """Reorder a reference element array into pySEs element order."""
   return f[elem_map]
+
+
+SPHERE_REF_REFINE = (4, 8, 9 + 2, 18 + 6)   # section M of the reference: face interior, cube corner, cube edge
+
+
+def build_sphere_pair(ne=3, npt=4, refine=SPHERE_REF_REFINE, wrapped=False):
+  """
+  The reference's refined ``SphereMesh`` and the same mesh built by pySEs.
+
+  The two number and orient elements differently, so they are matched by
+  position: each pySEs root is the reference base element with the same
+  centre, and each pySEs node is the reference node at the same point of the
+  matching element.
+
+  Returns
+  -------
+  grid, dims, info
+      From ``init_refined_cubed_sphere(..., return_mesh_info=True)``.
+  ref : mortar_reference.SphereMesh
+  node_map : tuple of three np.ndarray, shape (nelem, npt, npt)
+      ``ref_array[node_map]`` reorders a reference nodal array into pySEs layout.
+  """
+  from scipy.spatial import cKDTree
+  from pyses.mesh_generation.refinement import init_refined_cubed_sphere, _sphere_root_corners
+  from pyses.mesh_generation.spherical_coord_utils import unit_sphere_to_cart_coords
+  ref = mr.SphereMesh(ne, npt, refine)
+  # reference base elements, in its own numbering: rebuild their centres
+  ang = np.linspace(-np.pi / 4, np.pi / 4, ne + 1)
+  tn = np.tan(ang)
+  frames = [((1, 0, 0), (0, 1, 0), (0, 0, 1)), ((-1, 0, 0), (0, -1, 0), (0, 0, 1)), ((0, 1, 0), (-1, 0, 0), (0, 0, 1)),
+            ((0, -1, 0), (1, 0, 0), (0, 0, 1)), ((0, 0, 1), (1, 0, 0), (0, 1, 0)), ((0, 0, -1), (1, 0, 0), (0, -1, 0))]
+  ref_centres = []
+  for nrm, t1, t2 in frames:
+    nrm, t1, t2 = np.array(nrm, float), np.array(t1, float), np.array(t2, float)
+    for j in range(ne):
+      for i in range(ne):
+        c = np.array([nrm + tn[i + a] * t1 + tn[j + b] * t2 for b in (0, 1) for a in (0, 1)])
+        c = (c / np.linalg.norm(c, axis=1, keepdims=True)).mean(axis=0)
+        ref_centres.append(c / np.linalg.norm(c))
+  roots = _sphere_root_corners(ne, npt)
+  root_centres = roots.mean(axis=1)
+  root_centres /= np.linalg.norm(root_centres, axis=1, keepdims=True)
+  dist, base_to_root = cKDTree(root_centres).query(np.array(ref_centres))
+  assert dist.max() < 1e-6
+  levels = {int(base_to_root[b]): 1 for b in refine}
+  grid, dims, info = init_refined_cubed_sphere(ne, npt, levels, wrapped=wrapped, return_mesh_info=True)
+  pos = unit_sphere_to_cart_coords(np.asarray(grid["physical_coords"]))
+  centres = pos.mean(axis=(1, 2))
+  dist, elem = cKDTree(ref.pos.mean(axis=(1, 2))).query(centres)
+  assert dist.max() < 1e-9 and np.unique(elem).size == elem.size
+  node_map = [np.zeros(dims["shape"], dtype=int) for _ in range(3)]
+  for e in range(dims["num_elem"]):
+    d, k = cKDTree(ref.pos[elem[e]].reshape(-1, 3)).query(pos[e].reshape(-1, 3))
+    assert d.max() < 1e-12
+    i_ref, j_ref = np.unravel_index(k, (npt, npt))
+    node_map[0][e] = elem[e]
+    node_map[1][e] = i_ref.reshape(npt, npt)
+    node_map[2][e] = j_ref.reshape(npt, npt)
+  return grid, dims, info, ref, tuple(node_map)
