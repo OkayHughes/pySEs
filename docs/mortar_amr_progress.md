@@ -107,6 +107,100 @@ Smooth-field max errors of `P_h div u` (warped unit square, refined block `[0.25
 Pairwise orders at the interface are 2.01 to 2.13, as §2.5 predicts (`d − 1`); elsewhere the
 error equals the uniform mesh's.
 
+## Phase 4: shallow water
+
+Committed together with this section, after `467ff54`.
+
+Code:
+
+- `pyses/dynamical_cores/shallow_water_3d/explicit_terms.py`. Behind the static `"mortar" in h_grid`
+  check, `init_mortar_variables` adds `mass_flux = P_h(d_mass u)` and `bernoulli = P_h(|u|²/2 + phi)`,
+  both projected per level.
+- The mass divergence and the tracer-consistency flux use `mass_flux`. The gradient term is `-grad(bernoulli)`.
+  The vorticity term is `((f + ζ)/d_mass) k×F`.
+- `pyses/analytic_initialization/williamson_init.py` gains TC5 (`init_williamson_tc5_config`,
+  `init_williamson_tc5_state`).
+
+Tests: `tests/fast_tests/dynamical_cores_tests/test_mortar_shallow_water.py`, plus the GPU driver
+`tests/slow_tests/mortar_shallow_water.py` (`run` / `analyse`).
+
+| Gate 4 criterion | Tolerance | NumPy | JAX | torch |
+|---|---|---|---|---|
+| Sphere (`ne = 3`, 3 refined roots, TC2 α = π/4 + random constrained perturbation): relative `dE/dt` | ≤ 1e-12 | 2.5e-18 | 1.2e-17 | 3.4e-17 |
+| Sphere: relative `dM/dt` | ≤ 1e-13 | 2.8e-18 | 9.3e-18 | 1.1e-17 |
+| Warped periodic f-plane (4×4 roots, L-shaped block): `dE/dt` | ≤ 1e-12 | 1.5e-16 | 1.4e-18 | 3.1e-17 |
+| f-plane: `dM/dt` | ≤ 1e-13 | 5.3e-17 | 4.9e-17 | 3.6e-17 |
+| Non-vacuity (added): raw products in place of `F`, `G` give sphere / plane `dE/dt` | > 1e-9 | 1.4e-7 / 2.4e-2 | n/a | n/a |
+| Tracer-consistency flux equals `P_h(d_mass u)` | ≤ 1e-13 rel | pass | pass | pass |
+| RK4, 4 h, dt 600/300/150 s: mass drift | ≤ 1e-14 | ≤ 2e-16 | pass | pass |
+| RK4 energy drift (5.24e-7, 1.67e-8, 5.25e-10): order | ≥ 4 | 4.97, 4.99 | pass | pass |
+| AD probes on the tendency (forward vs reverse, FD directional) | pass | n/a | pass | pass |
+| Conforming shallow-water tendency bit-identical to `ad-hardening` (added) | bitwise | yes | yes | not comparable, see below |
+
+The RK4 drifts are larger than the reference's (7e-11, 2e-12, 5e-14) because the state carries a
+10 m/s random wind and a 10 % random depth perturbation. The ratio per halving is about 31, the
+same dt⁵ behaviour.
+
+Torch on `ad-hardening` is not bitwise reproducible from run to run: two runs of the same
+conforming tendency differ by up to 2.8e-17, even with `OMP_NUM_THREADS=1` and `PYTHONHASHSEED=0`.
+This branch and `ad-hardening` differ by at most 1.4e-17, inside that spread.
+
+Model runs used the `pyses_gate4` job on one Derecho A100 with JAX. Each run takes its
+`dt_dyn` from `eval_cfl_3d`, so a refined grid automatically gets the fine-mesh limit. "Fine" is
+uniform `2·ne`. The npz names carry the coarse `ne`.
+
+| Run | Elements | `dt_dyn` (s) | Days | Finite | Mass drift | Energy drift | Wall (s) |
+|---|---|---|---|---|---|---|---|
+| TC2 ne10 coarse | 600 | 450 | 5 | yes | 4.0e-16 | 5.5e-12 | 6 |
+| TC2 ne20 fine | 2400 | 300 | 5 | yes | 0 | 4.9e-14 | 6 |
+| TC2 ne10 refined (roots within 35° of (0°, 0°)) | 756 | 300 | 5 | yes | 0 | 2.2e-12 | 17 |
+| TC5 ne15 coarse | 1350 | 225 | 6 | yes | 1.7e-16 | 5.9e-6 | 13 |
+| TC5 ne30 fine | 5400 | 150 | 6 | yes | 1.7e-16 | 6.2e-7 | 18 |
+| TC5 ne15 refined (roots within 40° of the mountain) | 1827 | 163.6 | 6 | yes | 1.7e-16 | 3.3e-6 | 36 |
+| Galewsky ne30 coarse | 5400 | 150 | 6 | yes | 1.9e-16 | 3.7e-5 | 12 |
+| Galewsky ne60 fine | 21600 | 90 | 6 | yes | 3.8e-16 | 4.2e-6 | 25 |
+| Galewsky ne30 refined (roots centred 25°N to 70°N) | 9744 | 75 | 6 | yes | 1.9e-16 | 4.7e-6 | 58 |
+
+TC2 has hyperviscosity off. TC5 and Galewsky use `hypervis_opts.variable_resolution`. Energy drift in
+those two runs is hyperviscous dissipation.
+
+TC2 depth error against the analytic steady state at day 5, normalised as in Williamson et al.:
+
+| | l1 | l2 | linf |
+|---|---|---|---|
+| ne10 coarse | 4.60e-6 | 6.25e-6 | 3.57e-5 |
+| ne20 fine | 2.53e-7 | 3.40e-7 | 1.93e-6 |
+| ne10 refined | 4.95e-6 | 6.66e-6 | 5.21e-5 |
+| refined / coarse (≤ 1.5) | 1.08 | 1.07 | 1.46 |
+
+- **TC2 error field.** The refined error field (`tc2_refined_ne10_herr.png`) shows the same element-imprint pattern as the
+  coarse run. Inside the patch it is smaller.
+- **TC2 interface features.** No stripe follows the patch boundary. The largest refined-run errors are isolated nodes. Two of
+  them lie near the patch's southern corner (about 350°E, 35–45°S), which is where the linf ratio
+  of 1.46 comes from. That is within the bound, but it is the closest criterion to its limit.
+
+Against the uniform fine run, on a 1° nearest-node grid, at day 6:
+
+| | TC5 depth, rel l2 | TC5 max (m) | Galewsky vorticity, rel l2 | Galewsky max (1/s) |
+|---|---|---|---|---|
+| coarse | 2.54e-3 | 174 | 1.08 | 2.6e-4 |
+| refined | 1.47e-3 | 145 | 0.101 | 5.5e-5 |
+
+- **TC5.** The refined-minus-fine depth difference is close to zero inside the refined cap. All of
+  its structure is in the coarse region, with no signal at the interface.
+- **Galewsky.**
+  - Coarse ne30 is out of phase with ne60 by day 6, whereas the refined run tracks the fine one.
+  - The remaining differences are small filaments inside the band, a few points at the north pole
+    (coarse region), and faint ripples where a filament leaves the band near 280°E, 20°N.
+  - No noise is aligned with the hanging edges.
+
+Plots and npz files are in the session scratchpad, not the repository. To regenerate them, run
+`python -m tests.slow_tests.mortar_shallow_water run|analyse`.
+
+Backends: the fast tests pass on all three backends. NumPy: 6 passed, 1 skipped (the AD probes).
+JAX and torch: 5 passed, 2 skipped (the AD probes run; the monkeypatched non-vacuity test is
+NumPy only, because JIT caches would hide the patch). The model runs were on JAX (GPU) only.
+
 ## Backends
 
 Mortar tests (Phases 0–3) were run on NumPy, JAX and torch as listed above.
@@ -168,3 +262,8 @@ regression. Every mortar test passes on JAX.
    a master or slave edge. A refined block's corner, seen from its diagonal neighbour, is an
    interface DOF with the interface's second-order error; counting it as "elsewhere" makes the
    conforming-rate criterion appear to fail.
+9. **Phase 4 test cases.** TC5 was not in `pyses/analytic_initialization/`, so I added it. The
+   refined-plane budget test runs `models.shallow_water_f_plane` with `radius_earth = 1` on a
+   warped, refined periodic plane; it does not use a Williamson or Galewsky state. The
+   tracer-consistency term returns the projected flux whenever `common_variables` contains
+   `"mass_flux"`. That key exists only on mortar grids, so the conforming path is unchanged.
