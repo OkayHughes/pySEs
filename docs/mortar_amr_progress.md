@@ -201,6 +201,218 @@ Backends: the fast tests pass on all three backends. NumPy: 6 passed, 1 skipped 
 JAX and torch: 5 passed, 2 skipped (the AD probes run; the monkeypatched non-vacuity test is
 NumPy only, because JIT caches would hide the patch). The model runs were on JAX (GPU) only.
 
+## Phase 5: 3-D models and tracers
+
+Committed together with this section, after `e7431bc`. **Gate 5 is not passed**; see the status
+list at the end of this section.
+
+Code:
+
+- `pyses/tracer_transport/mortar_fct.py` (new): `assemble_tracer_fct`, the §2.8 flux-corrected,
+  bound-preserving assembly. It works level by level (vmapped), with Bernstein unknowns on
+  master edges and K = 8 defect-correction iterations. It can return diagnostics through a sink
+  (`set_diagnostic_sink`, `emit_diagnostics`), which works inside a jit.
+- `pyses/tracer_transport/eulerian_spectral.py`: in `tracer_euler_step`, behind `"mortar" in grid`:
+  - the new layer mass is `P_h(dp*)`;
+  - each tracer goes through `assemble_tracer_fct` instead of `project_tracer_3d`;
+  - the limiter bounds are relaxed to contain the clip-and-sum output `q*` (and the number of
+    relaxations is counted);
+  - when a sink is installed, it reports relaxations, `Σ α|F|`, `Σ |F|` and the worst bound
+    violation.
+- `pyses/dynamical_cores/run_dycore.py`: `constrain_initial_state`. `simulator()` passes the initial
+  state through it once: the dynamics go through `project_dynamics` and the tracers through
+  `constrain_tracers_mortar` (in `tracer_advection/eulerian_spectral.py`). On conforming grids it
+  returns its input unchanged (the same object).
+- `pyses/mesh_generation/mortar_tables.py`: new table `ta_restrict_weights` (see deviation 10).
+
+Tests: `tests/fast_tests/dynamical_cores_tests/tracer_tests/test_mortar_tracer_assembly.py`,
+`.../test_mortar_tracers_3d.py`. Drivers: `tests/slow_tests/mortar_tracer_transport.py` (the §2.8
+planar test), `tests/slow_tests/mortar_baroclinic_wave.py` (`run` / `analyse`).
+
+### Step 1: the models unchanged, step 2: operators
+
+Before any tracer change, HOMME (hydrostatic) and CAM-SE ran on a refined `ne = 3` sphere with
+three refined roots and no hyperviscosity.
+
+- **Mass.** `d_mass` and tracer mass were at roundoff (≤ 1.9e-16).
+- **`q = 1`.** The constant tracer stayed at 1 to 1.6e-13 refined and 1.0e-13 uniform. This is the
+  pre-existing clip-and-sum level; the projector itself is exact on constants.
+- **`q = 1` with hyperviscosity on.** The error is 7e-5 on uniform `ne = 3`, 6.7e-5 on uniform
+  `ne = 6`, and 7.0e-4 refined. This is a **pre-existing bug, not a mortar one**:
+  `calc_hypervis_tend_tracer` ignores `d_mass_scale`, so tracer hyperviscosity does not preserve
+  `q = 1` on any grid. At `ne = 15`, with the BW setup below, the refined error (4.4e-4) lies
+  between coarse (3.8e-4) and fine (5.3e-4). I have not fixed it; that is outside Phase 5.
+- **Operators.** `smooth_tensor`, the power iteration in `eval_tensor_hypervis_eigenvalue` and
+  `project_scalar_3d` all reach `project_scalar_wrapper`, which dispatches to the mortar projector.
+- **CFL.** `eval_cfl_3d` reports the fine-mesh limit: refined `ne = 3` gets 692 s against 1000 s
+  for uniform `ne = 6`. The refined value is smaller because the bilinear children of a root at a
+  cube corner are smaller than uniform `ne = 6` elements (area 0.0485 against 0.0535). Refining
+  face-centre roots only gives 1125 s.
+- **Conforming grids.** Two coupling steps of HOMME and CAM-SE on `ne = 3` are bit-identical to
+  `e7431bc` on NumPy and JAX (11 state arrays). torch is not bitwise reproducible (see Phase 4).
+
+### Gate 5
+
+Assembly on all three backends; model runs on JAX (one A100) unless stated.
+
+| Gate 5 criterion | Tolerance | Measured |
+|---|---|---|
+| `assemble_tracer_fct` equals reference `TracerAssembly.assemble`, four plane patterns, loose and tight bounds | ≤ 1e-11 | 2.2e-16 to 6.7e-16 (all backends) |
+| Same, section M sphere | ≤ 1e-11 | 6.1e-16 |
+| Smooth continuous tracer unchanged, K = 8 (`one_refined`, `l_shaped`) | ≤ 1e-8 | 4.9e-10, 1.4e-9 |
+| Random data on the refined sphere: undershoot / mass / `q = 1` / continuity | ≤ 1e-12 / 1e-14 / 1e-12 / 1e-12 | −1.4e-17 (`P_h` gives −0.134) / 7.5e-16 / 2.2e-16 / pass |
+| Every node within the bounds of the unknowns it combines (random data) | ≤ 1e-12 | 1.1e-16 |
+| Dry mass drift, 100 steps, moist BW, HOMME `ne = 15`, patch on the jet | roundoff | 3.3e-15 (coarse 2.0e-15) |
+| Tracer mass drift, 100 steps (passive tracers) | roundoff | 3.0e-14, 3.1e-14 (coarse 5.1e-14) |
+| Water-vapour mass drift, 100 steps | roundoff | 2.5e-11 (coarse 1.5e-11): pre-existing, see below |
+| `q = 1` stays 1, hyperviscosity off (`ne = 3`, 2 steps, HOMME and CAM-SE) | ≤ 1e-12 | ≤ 1.6e-13 |
+| `q = 1` stays 1, hyperviscosity on (BW `ne = 15`, 9 days) | ≤ 1e-12 | **4.4e-4** (coarse 3.8e-4, fine 5.3e-4): pre-existing bug |
+| Tracers within limiter bounds at every node, BW HOMME 9 days (9072 assembly stages) | ≤ 1e-12 | 4.4e-16 |
+| Same, BW CAM-SE until it failed | ≤ 1e-12 | 5.6e-16 |
+| BW HOMME to day 9: no interface-aligned noise in ps or 850 hPa vorticity | visual | none seen |
+| BW CAM-SE to day 9 | finite | **NaN between days 3 and 4** (uniform fine ne30 also fails, days 5–6) |
+| Planar transport: FCT L2 between `P_h` and unrefined; min q ≥ −1e-12 | see table | pass, all three shapes |
+| Conforming code paths untouched | bitwise | yes (NumPy, JAX) |
+
+Reported, not gated:
+
+| Run | Relaxations (total; per tracer) | Mean α |
+|---|---|---|
+| Planar transport, three shapes | 0 | 0.98 to 0.99 |
+| BW HOMME `ne = 15` refined, 9 days | 673,932; water vapour 1,905, constant 672,027, coscos 0 | 0.9998 |
+| BW CAM-SE `ne = 15` refined, 3 days | 73.9 M; water vapour 0, constant 384,457, coscos 0, dry air 73.5 M | n/a |
+
+A relaxation means the clip-and-sum output `q*` of an element fell outside that element's limiter
+bounds, so the bounds were widened to contain it before the assembly. Nearly all of them are on
+the constant tracer and on CAM-SE's `dry_air`. Both depart from 1 through the pre-existing
+hyperviscosity bug, so their `q*` leaves `[min, max]` by roundoff-sized amounts every step.
+
+#### Planar transport (§2.8)
+
+pySEs reproduces the reference's numbers (6 × 6 warped periodic plane, 2 × 2 refined block,
+SSP-RK3, `dt = 0.01`, `T = 4`):
+
+| Field | Unrefined L2 | Refined `P_h` L2 (min q) | Refined FCT L2 (min q) | FCT mass drift |
+|---|---|---|---|---|
+| Cosine bell, radius 2.0 | 0.073 | 0.059 (−1.6e-2) | 0.066 (−2.3e-19) | 5e-15 |
+| Cosine bell, radius 1.2 | 0.225 | 0.161 (−2.0e-2) | 0.210 (−8.3e-17) | 1e-13 |
+| Cylinder, radius 0.9 | 0.428 | 0.405 (−4.1e-2, max over 1 7.0e-2) | 0.417 (−1.2e-18) | 1e-14 |
+
+#### Baroclinic wave
+
+Moist baroclinic wave, with two extra passive tracers: a constant 1, and `cos²λ cos²φ`. Settings:
+
+- Hyperviscosity `variable_resolution`.
+- Coarse is uniform `ne = 15`, fine is uniform `ne = 30`.
+- In the refined run, roots with centres between 25°N and 70°N are refined (`dt_dyn` 128.6 s from
+  `eval_cfl_3d`).
+
+HOMME hydrostatic, day 9, against fine, on a 1° nearest-node grid:
+
+| | ps rel l2 (NH) | ps max (Pa) | vort850 rel l2 (NH) | vort850 max (1/s) |
+|---|---|---|---|---|
+| coarse | 1.14e-3 (1.22e-3) | 1589 | 0.647 (0.616) | 2.1e-4 |
+| refined | 7.47e-4 (1.61e-4) | 424 | 0.279 (0.163) | 8.8e-5 |
+
+Inside the patch, the refined-minus-fine differences are small. The structure that remains is in
+the coarse southern region; nothing is aligned with the hanging edges.
+
+CAM-SE:
+
+- Coarse `ne = 15` reaches day 9.
+- Uniform fine `ne = 30` goes NaN between days 5 and 6, without any mortar code. This instability
+  was known before this work.
+- Refined goes NaN between days 3 and 4. Its day-3 minimum ps is 97,861 Pa against 98,995 Pa for
+  fine. The bounds held to 5.6e-16 at every node up to the failure.
+
+I have not established whether the earlier failure comes from the mortar coupling or from the
+same instability reached sooner by the smaller elements. The dry-air relaxation count (25 M per
+day) suggests the CAM-SE `dry_air` tracer is involved.
+
+### Energy audit (report only, not implemented)
+
+HOMME nonhydrostatic, with `eval_energy_quantities`: W-integrated imbalance of each exchange pair.
+
+- **Uniform grids.** Every pair is at about 1e-15. Total dE/dt is 1.4e-15 (`ne = 3`) and 3.7e-16
+  (`ne = 6`).
+- **Refined `ne = 3`.** Total dE/dt is 1.17e-6. The imbalance comes from `ke_ke_1` (3.8e-4),
+  `ke_ke_2` (8.7e-4) and `ke_ie_2` (8.7e-10).
+
+The fix would follow §2.6, as Phase 4 did for shallow water: project `d_mass·u`, `KE`, `w²/2`, and
+the θ_v·u and exner·θ_v products before differentiating them. For CAM-SE the candidates are:
+
+- `eval_energy_gradient_term` (KE + φ);
+- `d_mass_u` and `d_pressure_u`;
+- temperature advection;
+- the pressure-gradient `grad exner` and `grad log exner`;
+- in the theta variant, the skew flux, the dry and moist mass fluxes, and `grad p`.
+
+None of this is implemented. It needs sign-off.
+
+### Backends
+
+| Test file | NumPy | JAX | torch (eager, `PYSES_JIT_COMPILE=0` as in `run_test_matrix.py`) |
+|---|---|---|---|
+| `test_mortar_tracer_assembly.py` | 9 passed, 1 skipped (AD) | 10 passed | 10 passed |
+| `test_mortar_tracers_3d.py` | 4 passed | 4 passed | 4 passed |
+
+**torch with `torch.compile` on (the backend's default outside the test suite) is wrong on
+refined grids: this is open.**
+
+- **In the model.** On the refined `ne = 3` sphere, HOMME hydrostatic, two steps:
+  - eager: `max|q − 1|` 1.4e-13, tracer mass at roundoff;
+  - compiled: `max|q − 1|` 5.0 after the first step and 8.3 after the second, with tracer mass
+    drift of 1e-3 to 5e-3. Dry mass stays at roundoff.
+- **No in-place mutation.** No grid table was modified in place (I compared md5 hashes of every
+  grid array before and after).
+- **The assembly alone compiles correctly.** Called on its own, compiled `assemble_tracer_fct`
+  matches eager exactly (difference 0) at 1, 3 and 30 levels, called in any order.
+- **But the model run breaks later compiled calls.** After the compiled model has run in the same
+  process, the same top-level call differs from eager by 0.87, with a bound violation of 0.19.
+- **Likely cause.** Something compiled under the model's nested vmap (tracers × levels) gives
+  wrong results and corrupts later compiled calls. Likely suspects are the `index_reduce_` /
+  custom-`autograd.Function` scatter-max under `torch.func.vmap` inside Dynamo; in one run, Dynamo
+  failed on exactly that op with symbolic shapes. Not localised further.
+- **Compiled 3-D runs are already broken on `e7431bc`.** With compile on, the conforming 3-D model
+  tests fail there too (below), so compiled 3-D torch was not a working configuration before this
+  phase either.
+- **Tracking.** The mortar fast tests catch the problem when run with compile on (3 failures).
+
+The torch conforming tests also fail with `torch.compile` on, on `e7431bc` too, so those failures
+are pre-existing:
+
+- `test_advection.py::test_tracer_consistency`;
+- five tests in `test_run_model.py`;
+- two in `test_run_shallow_water_3d.py`.
+
+They fail with the same 8 tests and the same `AttributeError: 'NoneType' object has no attribute
+'item'` from Dynamo on both commits.
+
+The full NumPy and JAX dynamical-core directories did not finish inside the 59-minute job limit,
+on either commit. No failure was printed before the timeout.
+
+### Gate 5 status
+
+Passed:
+- tracer assembly against the reference;
+- smooth-field preservation;
+- bounds at every node;
+- tracer and dry mass at roundoff;
+- the planar transport test;
+- the HOMME baroclinic wave to day 9;
+- `q = 1` with hyperviscosity off.
+
+Not passed:
+1. **`q = 1` to 1e-12 with hyperviscosity on.** The cause is the pre-existing `d_mass_scale` bug in
+   `calc_hypervis_tend_tracer`, which also breaks `q = 1` on uniform grids. The refined grid is
+   no worse than the uniform ones at `ne = 15`.
+2. **CAM-SE baroclinic wave to day 9.** Uniform `ne = 30` also fails. The refined run fails
+   sooner.
+3. **Water-vapour mass drift** of 2.5e-11 per 100 steps. Coarse uniform drifts 1.5e-11, so this
+   is pre-existing, not from the assembly: the passive tracers conserve to 3e-14.
+4. **torch with `torch.compile` on gives wrong tracers on refined grids** (see Backends above).
+   Eager torch, which is what the test matrix runs, passes.
+
 ## Backends
 
 Mortar tests (Phases 0–3) were run on NumPy, JAX and torch as listed above.
@@ -267,3 +479,27 @@ regression. Every mortar test passes on JAX.
    warped, refined periodic plane; it does not use a Williamson or Galewsky state. The
    tracer-consistency term returns the projected flux whenever `common_variables` contains
    `"mass_flux"`. That key exists only on mortar grids, so the conforming path is unchanged.
+10. **`ta_restrict_weights`.** A slave corner node can sit on two master edges, where it appears
+    in both edges' `ta_node_idx` with identical unit rows. If the restriction `S⁺ᵀ` used
+    `ta_weights` as they are, it would count such a node twice. `ta_restrict_weights` divides the
+    weights by the node's multiplicity across `ta_node_idx`; the prolongation still uses
+    `ta_weights`.
+11. **The flux limiter's `R` is clamped to [0, 1].** Without the clamp, bounds that exclude the
+    data can give `R > 1` or `R < 0`. The model never produces such bounds, because they are
+    relaxed to contain `q*` first.
+12. **The dynamics are projected at initialisation, as well as the tracers.** `constrain_initial_state`
+    also passes the dynamics through `project_dynamics`. Otherwise the first tracer step would see
+    an unconstrained `d_mass`. `phi_surf` is not projected; that matters only for nonhydrostatic
+    HOMME with topography on a refined grid, which no test covers yet.
+13. **Diagnostics go through a sink, not the return value.** A sink keeps `tracer_euler_step`'s
+    signature unchanged. The relaxation count, `Σ α|F|`, `Σ |F|` and the exact bound violation
+    reach a callback set with `mortar_fct.set_diagnostic_sink` (`jax.debug.callback` under JAX).
+    With no sink installed, nothing is computed.
+14. **Tracer mass is measured against the remapped `d_mass`.** The state the simulator yields
+    carries remapped tracers but dynamics that have not yet been remapped. Measuring tracer mass
+    with the unremapped `d_mass` showed drifts of about 1e-4 that were not real.
+15. **The bound check is the exact per-node stencil bound.** Each node is checked against the
+    bounds of the unknowns it actually combines: the element bounds of its assembly coincidences,
+    or `b_min`/`b_max` on a Γ copy, or the edge unknowns with positive weight on a dependent node.
+    An earlier one-hop neighbourhood check was too strict: a Bernstein unknown's support spans its
+    whole master edge, so that check reported 3.8e-6 at `ne = 15` where nothing was violated.

@@ -542,6 +542,14 @@ def init_mortar_tables(topology, mass_matrix):
     ta_weights[k] = bw
     for n in dep:
       ta_dependent_mask[n] = 1.0
+  # A slave corner on two hanging edges is listed under both master edges, with
+  # the same unit weight on the same corner unknown. Restriction must count it once.
+  multiplicity = np.zeros_like(W)
+  for k in range(n_me):
+    for n in ta_node_idx[k]:
+      multiplicity[tuple(n)] += 1.0
+  ta_multiplicity = multiplicity[ta_node_idx[..., 0], ta_node_idx[..., 1], ta_node_idx[..., 2]]
+  ta_restrict_weights = ta_weights / np.maximum(ta_multiplicity, 1.0)[..., None]
 
   # ---- min/max triple: all coincidences, plus node q <-> node q across each hanging edge
   minmax_pairs = coincidence_pairs(topology["all_node_cluster"])
@@ -576,6 +584,7 @@ def init_mortar_tables(topology, mass_matrix):
       "ta_edge_gamma": ta_edge_gamma,
       "ta_node_idx": [ta_node_idx[..., 0], ta_node_idx[..., 1], ta_node_idx[..., 2]],
       "ta_weights": ta_weights,
+      "ta_restrict_weights": ta_restrict_weights,
       "ta_dependent_mask": ta_dependent_mask,
       "ta_bern_from_nodal": ta_bern_from_nodal,
   }

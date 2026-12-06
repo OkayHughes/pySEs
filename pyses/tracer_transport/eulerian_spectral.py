@@ -4,6 +4,8 @@ from ..operations_2d.local_assembly import minmax_scalar, project_scalar
 from ..dynamical_cores.operators_3d import horizontal_divergence_3d
 from ..dynamical_cores.hyperviscosity import scalar_harmonic_3d
 from ..operations_2d.limiters import full_limiter, clip_and_sum_limiter
+from . import mortar_fct
+from .mortar_fct import assemble_tracer_fct
 from functools import partial
 _be = _get_backend()
 jnp = _be.np
@@ -188,6 +190,11 @@ def tracer_euler_step(tracer_mass_stacked,
   interim_velocity = u_d_mass_avg / interim_d_mass[:, :, :, :, np.newaxis]
   tracer_mins, tracer_maxs = calc_minmax(tracer_mass_stacked / interim_d_mass, grid, dims,
                                          smooth_tau=limiter_tau)
+  mortar = "mortar" in grid
+  report = mortar and mortar_fct.diagnostics_enabled()
+  if mortar:
+    # the continuous mass the next stage divides by (handoff section 2.8)
+    d_mass_new = project_tracer_3d(d_mass_for_limiter, grid, dims)
 
   # vmap the per-tracer advect/limit/project over the leading tracer axis
   # (tracer_mass, hypervis tendency, and the two limiter bounds are all batched
@@ -200,9 +207,27 @@ def tracer_euler_step(tracer_mass_stacked,
     tracer_out = clip_and_sum_limiter(tracer_out, grid["mass_matrix"],
                                       tracer_min, tracer_max, d_mass_for_limiter,
                                       smooth_tau=limiter_tau, smooth_tau_A=limiter_tau_A)
-    return project_tracer_3d(tracer_out, grid, dims)
+    if not mortar:
+      return project_tracer_3d(tracer_out, grid, dims)
+    # bound-preserving assembly in place of P_h; the bounds are the ones the
+    # limited values satisfy (the limiter relaxes a bound to an out-of-bound element mean)
+    q_star = tracer_out / d_mass_for_limiter
+    lo = jnp.minimum(tracer_min, jnp.min(q_star, axis=(1, 2)))
+    hi = jnp.maximum(tracer_max, jnp.max(q_star, axis=(1, 2)))
+    if not report:
+      return assemble_tracer_fct(q_star, d_mass_for_limiter, lo, hi, d_mass_new, grid, dims)
+    mass, alpha_flux, abs_flux, violation = assemble_tracer_fct(q_star, d_mass_for_limiter, lo, hi, d_mass_new,
+                                                                grid, dims, diagnostics="sums")
+    tol = 1e-13
+    relaxations = jnp.sum(lo < tracer_min - tol) + jnp.sum(hi > tracer_max + tol)
+    return mass, relaxations, alpha_flux, abs_flux, violation
 
-  return _be.vmap(per_tracer)(tracer_mass_stacked, hypervis_tracer_tend, tracer_mins, tracer_maxs)
+  if not report:
+    return _be.vmap(per_tracer)(tracer_mass_stacked, hypervis_tracer_tend, tracer_mins, tracer_maxs)
+  mass, relaxations, alpha_flux, abs_flux, violation = _be.vmap(per_tracer)(
+      tracer_mass_stacked, hypervis_tracer_tend, tracer_mins, tracer_maxs)
+  mortar_fct.emit_diagnostics(relaxations, alpha_flux, abs_flux, violation)
+  return mass
 
 
 @partial(jit, static_argnames=["dims"])

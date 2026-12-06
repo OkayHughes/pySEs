@@ -17,7 +17,8 @@ from .model_state import (sum_dynamics_series,
 from .homme.thermodynamics import eval_balanced_geopotential
 from .mass_coordinate import d_mass_to_surface_mass, surface_mass_to_midlevel_mass
 from .physics_dynamics_coupling import coupling_types
-from .tracer_advection.eulerian_spectral import advance_tracers
+from .tracer_advection.eulerian_spectral import advance_tracers, constrain_tracers_mortar
+from .model_state import project_dynamics
 from .model_info import cam_se_models, cam_se_stable_models
 from functools import partial
 _be = _get_backend()
@@ -260,6 +261,35 @@ _COUPLING_STATIC_ARGNAMES = ["model", "dims", "timestep_config"]
 advance_coupling_step = partial(jit, static_argnames=_COUPLING_STATIC_ARGNAMES)(_advance_coupling_step)
 
 
+def constrain_initial_state(state_in, h_grid, dims, model):
+  """
+  Move an initial state into the constrained space of a non-conforming grid.
+
+  Initial conditions are sampled pointwise. At constrained (slave) nodes that
+  differs from the master edge polynomial. The dynamics only ever add
+  projected tendencies, so a sampled ``d_mass`` would stay off the
+  constrained space, and the tracer mixing ratio ``q = 1`` would not be kept.
+  The dynamics fields are projected once and every tracer goes through the
+  bound-preserving assembly once. The state is returned unchanged on conforming grids.
+
+  Parameters
+  ----------
+  state_in : model state dict
+  h_grid : `SpectralElementGrid`
+  dims : frozendict[str, int]
+  model : model_info.models
+
+  Returns
+  -------
+  state_out : model state dict
+  """
+  if "mortar" not in h_grid:
+    return state_in
+  dynamics = {**state_in["dynamics"], **project_dynamics(state_in["dynamics"], h_grid, dims, model)}
+  tracers = constrain_tracers_mortar(state_in["tracers"], dynamics["d_mass"], h_grid, dims, model)
+  return wrap_model_state(dynamics, state_in["static_forcing"], tracers)
+
+
 def validate_custom_configuration(state_in,
                                   h_grid, v_grid,
                                   physics_config,
@@ -360,7 +390,7 @@ def init_simulator(h_grid,
     step_fn = advance_coupling_step
 
   def simulator(state_in, physics_forcing=None):
-    state_n = state_in
+    state_n = constrain_initial_state(state_in, h_grid, dims, model)
     t = 0.0
     step_idx = 0
     while True:

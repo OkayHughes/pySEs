@@ -170,3 +170,43 @@ def advance_tracers(tracers,
                                                 d_mass_hypervis_avg=d_mass_hypervis_avg)
   stacked_tracer_out = stacked_tracer_mass_out / d_mass_end[jnp.newaxis, :, :, :, :]
   return ravel_tracers(stacked_tracer_out, tracer_names, model)
+
+
+def constrain_tracers_mortar(tracers, d_mass, grid, dims, model):
+  """
+  Move initial tracer fields into the constrained space of a mortar grid.
+
+  Analytic initial conditions sampled pointwise at constrained (slave) nodes
+  are not in the constrained space, and their first stages can leave the
+  bounds (handoff section 2.8). Each tracer goes through
+  :func:`~pyses.tracer_transport.mortar_fct.assemble_tracer_fct` once, with
+  the element bounds of its own neighbourhood, so the result is bounded, mass
+  conserving and keeps ``q = 1``.
+
+  Parameters
+  ----------
+  tracers : dict
+      Tracer state dict from :func:`wrap_tracers` (mixing ratios).
+  d_mass : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      Layer mass, already in the constrained space.
+  grid : SpectralElementGrid
+      Non-conforming grid.
+  dims : frozendict[str, int]
+      Grid dimensions.
+  model : model_info.models
+      Model identifier.
+
+  Returns
+  -------
+  tracers_out : dict
+      Same structure, constrained mixing ratios.
+  """
+  from ...tracer_transport.eulerian_spectral import calc_minmax
+  from ...tracer_transport.mortar_fct import assemble_tracer_fct
+  stacked, names = flatten_tracers(tracers, model)
+  lo, hi = calc_minmax(stacked, grid, dims)
+
+  def one(q, lo_t, hi_t):
+    return assemble_tracer_fct(q, d_mass, lo_t, hi_t, d_mass, grid, dims) / d_mass
+
+  return ravel_tracers(_be.vmap(one)(stacked, lo, hi), names, model)
