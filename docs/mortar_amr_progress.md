@@ -351,7 +351,74 @@ the θ_v·u and exner·θ_v products before differentiating them. For CAM-SE the
 
 None of this is implemented. It needs sign-off.
 
-### Backends
+### Phase 6: differentiation
+
+Tests: `tests/fast_tests/ad_tests/test_mortar_step_gradients.py`. These are the cases of
+`test_step_gradients.py` rebuilt on the refined `ne = 3` sphere (`{4: 1, 8: 1, 20: 1}`,
+`calc_smooth_tensor=True`), with the initial state passed through `constrain_initial_state`. The
+controls, outputs, seeds and tolerances are unchanged.
+
+### Bug found: the limiter surrogate's bounds were NaN across hanging edges
+
+With `limiter_tau` set, the refined CAM-SE step returned NaN in every field on both backends,
+before any differentiation. Turning off the forcing or the tensor smoothing changed nothing;
+turning off `limiter_tau` removed it.
+
+The cause is in `minmax_scalar`. With `smooth_tau`, it builds the derivative from softmax weights
+`exp((f_j − result_j) / τ)`, which assumes every copy of a node holds the same extremum. On a
+mortar grid, `minmax_triple` also pairs nodes at different positions across a hanging edge, and
+their extrema differ. All the weights reaching a node could then underflow, giving 0 / 0.
+
+The mortar branch now weights each incoming pair against the receiving node's extremum,
+`exp((f_j − result_i) / τ)`. One pair attains that extremum, so the denominator is at least 1.
+The conforming branch is unchanged. Regression test: `test_soft_bounds_on_hanging_edges`, which
+checks the values against the exact bounds and checks that the derivative is finite and convex,
+for spreads of 1 and 1e6 `τ`.
+
+### Gate 6 results
+
+The relative residual is `|<w, Jv> − <Jᵀw, v>| / max(|·|, 1)`.
+
+| Test | Tolerance | torch, eager (CPU) | JAX, GPU (A100) | JAX, CPU |
+|---|---|---|---|---|
+| soft bounds on hanging edges (kernel) | 1e-12 | 0 | 0 | 1.6e-16 |
+| CAM-SE step, limiter surrogate | 1e-10 | 8.4e-16 | **1.16e-6: FAIL** | aborts in XLA |
+| HOMME NH step | 1e-4 | 0 | did not finish in 55 min | aborts in XLA |
+| CAM-SE 2-step trajectory, `grad` vs `jvp` | 1e-8 | 1.9e-14 | did not finish in 55 min | aborts in XLA |
+| mortar tables receive no gradient | — | pass | n/a | n/a |
+
+**Gate 6 is met on torch. It is not met on JAX.**
+
+**JAX GPU, CAM-SE step.** The mismatch is 1.16e-6, at the level the conforming suite records as
+branch noise from an exact limiter (5e-6). My unconfirmed reading is risk R9 of the handoff:
+
+- JAX compiles the JVP and the VJP as separate programs, so they linearize at primals that differ
+  by roundoff;
+- the mortar tracer assembly (`assemble_tracer_fct`) has exact min/max and Zalesak switches with
+  no straight-through surrogate, so those switches can flip between the two programs;
+- torch eager shares one primal between both modes, so it cannot see this.
+
+Closing the gap would need a surrogate for the FCT's switches, as `limiter_tau` provides for the
+element limiter. That is a design decision, not a tolerance change, so I stopped here.
+
+**JAX CPU.** All three step tests abort while compiling the JVP program, with
+`allocateMappedMemory failed: Cannot allocate memory`. Sampled once a second, the process's
+mapping count reached 60,059 against `vm.max_map_count = 65,530`, while RSS was only 28 GB. XLA's
+CPU JIT allocates mapped sections per kernel, and the mortar AD programs exceed the per-process
+mapping limit. This is a node setting, and XLA flags did not help:
+`--xla_cpu_parallel_codegen_split_count=1` fails the same way. It is the same failure family as
+the pre-existing aborts under Backends.
+
+### Mortar tables and gradients
+
+No production path differentiates with respect to the grid: every differentiated function closes
+over `h_grid` as a constant, and the only internal `root_solve` (`homme/implicit_terms.py`) has no
+grid arrays in `theta`. JAX closure constants carry no tangent. On torch,
+`test_mortar_tables_receive_no_gradient` checks that after a reverse pass no float mortar table
+requires or holds a gradient. I therefore did not add `stop_gradient` at construction. On JAX it
+would be a no-op outside a trace.
+
+## Backends
 
 | Test file | NumPy | JAX | torch (eager, `PYSES_JIT_COMPILE=0` as in `run_test_matrix.py`) |
 |---|---|---|---|
@@ -730,3 +797,5 @@ regression. Every mortar test passes on JAX.
     once, at initialisation.
 19. **`assemble_tracer_fct` is not compiled on torch** (`jit_eager_on_torch`), to work around
     Inductor CPU miscompiles. On NumPy and JAX it is jitted as before.
+20. **`minmax_scalar`'s surrogate weights are per pair on mortar grids** (Phase 6). The
+    conforming form assumes coincident copies, and it gave 0 / 0 across hanging edges.

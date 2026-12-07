@@ -450,7 +450,19 @@ def minmax_scalar(f,
     delta = scaled_f - result_const
     # Constant weights: the derivative is a convex combination of the copies.
     weight = _be.stop_gradient(jnp.exp(delta / smooth_tau))
-    surrogate = result_const + assemble(weight * delta, False) / assemble(weight, False)
+    if "mortar" in grid and not do_sharding:
+      # The pairs across a hanging edge join nodes at different positions, whose
+      # extrema differ: measure each contribution against the receiving node's
+      # extremum. One contribution attains it, so the denominator is >= 1 (the
+      # conforming form can sum underflowed weights only, 0 / 0).
+      targets = (rows[0], rows[1], rows[2])
+      delta_in = _be.index_get(scaled_f, (cols[0], cols[1], cols[2])) - _be.index_get(result_const, targets)
+      weight_in = _be.stop_gradient(jnp.exp(delta_in / smooth_tau))
+      numerator = _be.index_add(weight * delta, targets, weight_in * delta_in)
+      denominator = _be.index_add(weight, targets, weight_in)
+      surrogate = result_const + numerator / denominator
+    else:
+      surrogate = result_const + assemble(weight * delta, False) / assemble(weight, False)
     result = straight_through(result, surrogate)
   if do_sharding:
     result = result.reshape(shape, out_sharding=usual_scalar_sharding)
