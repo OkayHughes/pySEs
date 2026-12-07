@@ -198,7 +198,6 @@ def _stencil_bound_violation(q_new, lo_e, hi_e, b_min, b_max, copy_mask, grid):
   return jnp.maximum(jnp.maximum(jnp.max(lo - q_new), jnp.max(q_new - hi)), 0.0)
 
 
-@partial(jit, static_argnames=["dims", "num_iter", "diagnostics"])
 def assemble_tracer_fct(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, dims, num_iter=8,
                         diagnostics=False):
   """
@@ -250,6 +249,10 @@ def assemble_tracer_fct(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, dims,
     return mass, jnp.sum(alpha_flux), jnp.sum(abs_flux), jnp.max(violation)
   total = jnp.sum(abs_flux)
   return mass, jnp.where(total > 0.0, jnp.sum(alpha_flux) / jnp.where(total > 0.0, total, 1.0), 1.0)
+
+
+# eager on torch: Inductor's CPU backend miscompiles these scatters (see _config.py)
+assemble_tracer_fct = _be.jit_eager_on_torch(assemble_tracer_fct, static_argnames=["dims", "num_iter", "diagnostics"])
 
 
 # ---- runtime diagnostics (off unless a driver installs a sink before compiling)

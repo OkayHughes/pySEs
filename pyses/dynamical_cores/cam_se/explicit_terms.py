@@ -12,6 +12,7 @@ from .thermodynamics import eval_Rgas_dry
 from .thermodynamics import eval_cp_dry
 from .thermodynamics import eval_virtual_temperature
 from ..model_state import wrap_dynamics, wrap_tracer_consist_dynamics
+from ...operations_2d.local_assembly import project_scalar_mortar
 from enum import Enum
 from functools import partial
 _be = _get_backend()
@@ -115,20 +116,76 @@ def init_common_variables(dynamics,
                                    pressure_model_lev,
                                    R_dry,
                                    phi_surf)
-  return {"horizontal_wind": wind,
-          "temperature": temperature,
-          "phi": phi,
-          "d_mass": d_mass,
-          "d_pressure": d_pressure,
-          "virtual_temperature": virtual_temperature,
-          "cp": cp,
-          "cp_dry": cp_dry,
-          "R_dry": R_dry,
-          "grad_pressure": grad_pressure,
-          "density_inv": density_inv,
-          "pressure_midlevel": pressure_model_lev,
-          "phi_surf": phi_surf,
-          "coriolis_param": coriolis_param}
+  common_variables = {"horizontal_wind": wind,
+                      "temperature": temperature,
+                      "phi": phi,
+                      "d_mass": d_mass,
+                      "d_pressure": d_pressure,
+                      "virtual_temperature": virtual_temperature,
+                      "cp": cp,
+                      "cp_dry": cp_dry,
+                      "R_dry": R_dry,
+                      "grad_pressure": grad_pressure,
+                      "density_inv": density_inv,
+                      "pressure_midlevel": pressure_model_lev,
+                      "phi_surf": phi_surf,
+                      "coriolis_param": coriolis_param}
+  if "mortar" in h_grid:
+    common_variables = init_mortar_variables(common_variables, h_grid)
+  return common_variables
+
+
+def _project_levels(variable, h_grid):
+  """``P_h`` at each level of a 3-D scalar on a non-conforming grid."""
+  return _be.vmap(partial(project_scalar_mortar, grid=h_grid), in_axes=-1, out_axes=-1)(variable)
+
+
+def init_mortar_variables(common_variables,
+                          h_grid):
+  """
+  Add the projected products that make the CAM-SE energy budget exact on a mortar grid.
+
+  With ``P = P_h`` (``docs/mortar_amr_handoff.md`` section 2.6):
+
+  * ``mass_flux = P(d_mass u)`` replaces ``d_mass u`` in the mass divergence
+    and the tracer flux; ``F / d_mass`` is the velocity that advects
+    temperature and is rotated by the vorticity term;
+  * ``pressure_flux = P(d_pressure u)`` replaces ``d_pressure u`` in the
+    vertical pressure velocity, and ``F_p / d_pressure`` advects pressure;
+  * ``ke = P(|u|^2 / 2)`` and ``phi_proj = P(phi)`` are differentiated in
+    the energy-gradient term.
+
+  The geopotential reaches the energy budget through ``omega`` in the
+  temperature equation, as ``(phi - phi_s) div(F_p)`` summed pointwise; the
+  momentum equation differentiates ``phi_proj``. The temperature equation
+  therefore also gets ``(phi_proj - phi)(-div F_p) / (cp d_pressure)``, the
+  difference in work, which is zero on a conforming grid. With the basic
+  pressure gradient the energy budget is then exact (dry); the Exner forms
+  keep their conforming-grid error.
+
+  Parameters
+  ----------
+  common_variables : dict[str, Array]
+      From :func:`init_common_variables`.
+  h_grid : SpectralElementGrid
+      Non-conforming horizontal grid (``"mortar" in h_grid``).
+
+  Returns
+  -------
+  common_variables : dict[str, Array]
+      Updated copy, with ``"mass_flux"`` marking the mortar path.
+  """
+  cv = dict(common_variables)
+  u = cv["horizontal_wind"]
+
+  def project_vector(vector):
+    return jnp.stack([_project_levels(vector[..., comp], h_grid) for comp in range(vector.shape[-1])], axis=-1)
+
+  cv["mass_flux"] = project_vector(cv["d_mass"][..., None] * u)
+  cv["pressure_flux"] = project_vector(cv["d_pressure"][..., None] * u)
+  cv["ke"] = _project_levels(physical_dot_product(u, u) / 2.0, h_grid)
+  cv["phi_proj"] = _project_levels(cv["phi"], h_grid)
+  return cv
 
 
 @jit
@@ -157,7 +214,10 @@ def eval_temperature_horiz_advection_term(common_variables,
       Horizontal temperature advection tendency ``-u · grad(T)`` (K s^-1).
   """
   grad_temperature = horizontal_gradient_3d(common_variables["temperature"], h_grid, physics_config)
-  u_dot_grad_temperature = physical_dot_product(common_variables["horizontal_wind"], grad_temperature)
+  u = common_variables["horizontal_wind"]
+  if "mass_flux" in common_variables:
+    u = common_variables["mass_flux"] / common_variables["d_mass"][..., None]
+  u_dot_grad_temperature = physical_dot_product(u, grad_temperature)
   return -u_dot_grad_temperature
 
 
@@ -194,12 +254,21 @@ def eval_temperature_vertical_advection_term(common_variables,
   """
   u = common_variables["horizontal_wind"]
   cp = common_variables["cp"]
-  d_pressure_u = common_variables["d_pressure"][:, :, :, :, np.newaxis] * u
+  if "mass_flux" in common_variables:
+    d_pressure_u = common_variables["pressure_flux"]
+    u = d_pressure_u / common_variables["d_pressure"][..., None]
+  else:
+    d_pressure_u = common_variables["d_pressure"][:, :, :, :, np.newaxis] * u
   div_d_pressure_u = horizontal_divergence_3d(d_pressure_u, h_grid, physics_config)
   u_dot_grad_pressure = physical_dot_product(u, common_variables["grad_pressure"])
   d_pressure_tend = -jnp.cumsum(div_d_pressure_u, axis=3) + 0.5 * div_d_pressure_u
   vertical_pressure_velocity = d_pressure_tend + u_dot_grad_pressure
-  return common_variables["density_inv"] * vertical_pressure_velocity / cp
+  heating = common_variables["density_inv"] * vertical_pressure_velocity / cp
+  if "mass_flux" in common_variables:
+    # work of the projected geopotential gradient (see init_mortar_variables)
+    heating += ((common_variables["phi_proj"] - common_variables["phi"]) * -div_d_pressure_u /
+                (cp * common_variables["d_pressure"]))
+  return heating
 
 
 @jit
@@ -227,7 +296,10 @@ def eval_d_mass_divergence_term(common_variables,
   d_mass_tend : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
       Layer-mass tendency ``-div(d_mass * u)`` (Pa s^-1).
   """
-  d_mass_u = common_variables["d_mass"][:, :, :, :, np.newaxis] * common_variables["horizontal_wind"]
+  if "mass_flux" in common_variables:
+    d_mass_u = common_variables["mass_flux"]
+  else:
+    d_mass_u = common_variables["d_mass"][:, :, :, :, np.newaxis] * common_variables["horizontal_wind"]
   div_d_mass_u = horizontal_divergence_3d(d_mass_u, h_grid, physics_config)
   return -div_d_mass_u
 
@@ -259,6 +331,8 @@ def eval_energy_gradient_term(common_variables,
       Wind tendency ``-grad(KE + phi)`` (m s^-2).
   """
   u = common_variables["horizontal_wind"]
+  if "mass_flux" in common_variables:
+    return -horizontal_gradient_3d(common_variables["ke"] + common_variables["phi_proj"], h_grid, physics_config)
   phi = common_variables["phi"]
   kinetic_energy = physical_dot_product(u, u) / 2.0
   return -horizontal_gradient_3d(kinetic_energy + phi, h_grid, physics_config)
@@ -293,6 +367,9 @@ def eval_vorticity_term(common_variables,
   u = common_variables["horizontal_wind"]
   coriolis_parameter = common_variables["coriolis_param"]
   vorticity = horizontal_vorticity_3d(u, h_grid, physics_config)
+  if "mass_flux" in common_variables:
+    # rotate the projected flux, so the term does no work against it
+    u = common_variables["mass_flux"] / common_variables["d_mass"][..., None]
   return jnp.stack((u[:, :, :, :, 1] * (coriolis_parameter[:, :, :, np.newaxis] + vorticity),
                     -u[:, :, :, :, 0] * (coriolis_parameter[:, :, :, np.newaxis] + vorticity)), axis=-1)
 
@@ -396,6 +473,8 @@ def eval_tracer_consistency_term(common_variables):
   d_mass_u : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx, 2], Float]
       Horizontal mass flux ``d_mass * u`` (Pa m s^-1).
   """
+  if "mass_flux" in common_variables:
+    return common_variables["mass_flux"]
   return common_variables["d_mass"][:, :, :, :, jnp.newaxis] * common_variables["horizontal_wind"]
 
 

@@ -582,7 +582,13 @@ def eval_hypervis_terms(dynamics,
   hypervisc_tend_for_tracer = jnp.where(nu_d_mass > 0.0,
                                         hypervis_state["d_mass"] / safe_nu_d_mass,
                                         jnp.zeros_like(hypervis_state["d_mass"]))
-  tracer_consistency = wrap_tracer_consist_hypervis(1.0 * dynamics["d_mass"],
+  # The tracer operand scale: the mass diffused here, d_mass - d_mass_ref, made
+  # positive again with the flat-ground reference (constant on each level, so
+  # its Laplacian vanishes). Its biharmonic equals the d_mass one above, which
+  # is what lets tracer hyperviscosity keep q = 1 exactly.
+  flat_ref = eval_ref_state(jnp.zeros_like(static_forcing["phi_surf"]), v_grid, physics_config,
+                            diffusion_config, model)
+  tracer_consistency = wrap_tracer_consist_hypervis(d_mass_pert + flat_ref["d_mass"],
                                                     hypervisc_tend_for_tracer)
   return dynamics_tend, tracer_consistency
 

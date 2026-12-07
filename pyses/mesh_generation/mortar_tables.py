@@ -564,17 +564,17 @@ def init_mortar_tables(topology, mass_matrix):
 
   tables = {
       "slave_idx": triple(slave_nodes, (n_s,)),
-      "master_idx": [master_idx[..., 0], master_idx[..., 1], master_idx[..., 2]],
+      "master_idx": _split(master_idx),
       "interp_weights": interp_weights,
       "slave_mask": _mask_from(slave_nodes, W.shape),
       "gamma_idx": triple(gamma_idx, (n_gamma,)),
-      "gamma_copy_idx": [copy_nodes[:, 0], copy_nodes[:, 1], copy_nodes[:, 2]],
+      "gamma_copy_idx": _split(copy_nodes),
       "gamma_copy_dof": gamma_copy_dof,
       "gamma_mass_inv": gamma_mass_inv,
-      "fc_master_idx": [fc_master_idx[..., 0], fc_master_idx[..., 1], fc_master_idx[..., 2]],
+      "fc_master_idx": _split(fc_master_idx),
       "fc_master_axis": fc_master_axis,
       "fc_master_sign": fc_master_sign,
-      "fc_slave_idx": [fc_slave_idx[..., 0], fc_slave_idx[..., 1], fc_slave_idx[..., 2]],
+      "fc_slave_idx": _split(fc_slave_idx),
       "fc_slave_axis": fc_slave_axis,
       "fc_slave_sign": fc_slave_sign,
       "fc_slave_master": fc_slave_master,
@@ -582,13 +582,24 @@ def init_mortar_tables(topology, mass_matrix):
       "fc_A1_minus_w": fc_A1_minus_w,
       "minmax_triple": _pairs_to_triple(minmax_pairs),
       "ta_edge_gamma": ta_edge_gamma,
-      "ta_node_idx": [ta_node_idx[..., 0], ta_node_idx[..., 1], ta_node_idx[..., 2]],
+      "ta_node_idx": _split(ta_node_idx),
       "ta_weights": ta_weights,
       "ta_restrict_weights": ta_restrict_weights,
       "ta_dependent_mask": ta_dependent_mask,
       "ta_bern_from_nodal": ta_bern_from_nodal,
   }
   return tables, unconstrained_pairs, denom
+
+
+def _split(nodes):
+  """
+  The three index components of ``nodes[..., 3]``, each contiguous.
+
+  Strided column views would reach torch as strided tensors, and Inductor's
+  2-D tiled CPU scatter (torch 2.12) mis-addresses strided index inputs:
+  the mortar tracer assembly then gave wrong sums and corrupted the heap.
+  """
+  return [np.ascontiguousarray(nodes[..., k]) for k in range(3)]
 
 
 def _mask_from(nodes, shape):

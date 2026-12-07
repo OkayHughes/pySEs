@@ -59,6 +59,9 @@ def run(model_name, grid_kind, ne, days, outdir, npt=4):
   physics_config, diffusion_config, timestep_config = init_default_config(
       ne if grid_kind != "fine" else 2 * ne, grid, v_grid, dims, model,
       hypervis_type=hypervis_opts.variable_resolution)
+  form = os.environ.get("CAM_SE_DYNAMICS_FORM")
+  if form:   # "theta_d" or "T": which formulation advances CAM-SE
+    timestep_config = type(timestep_config)({**timestep_config, "cam_se_dynamics_form": form})
   state = init_baroclinic_wave_state(grid, v_grid, physics_config, init_baroclinic_wave_config(model_config=physics_config),
                                      dims, model, moist=True, pert_type=perturbation_opts.exponential)
   ones = jnp.ones_like(state["dynamics"]["d_mass"])

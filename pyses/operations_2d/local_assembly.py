@@ -210,6 +210,78 @@ def project_scalar_mortar(f,
   return y
 
 
+def project_scalar_weighted_mortar(f,
+                                   weight,
+                                   grid,
+                                   num_iter=6):
+  """
+  Weighted W-orthogonal projection onto the constrained space of a non-conforming grid.
+
+  Returns the ``x`` in the constrained space with ``<v, weight x>_W = <v, weight f>_W``
+  for every constrained ``v``, i.e. ``P_h(weight x) = P_h(weight f)``. With
+  ``x = P_w(f)``, ``<weight g, x>_W = <weight g, f>_W`` for any constrained
+  ``g``: a tendency projected this way exchanges energy ``weight g^2 / 2``
+  pointwise, as on a conforming grid. Off the hanging edges the weighted
+  product of constrained fields is already constrained, so only the interface
+  couples; preconditioned conjugate gradients with ``P_h(r / weight)`` reach
+  roundoff in a few iterations when ``weight`` is smooth.
+
+  Parameters
+  ----------
+  f : Array[tuple[elem_idx, gll_idx, gll_idx], Float]
+      Field to project (discontinuous).
+  weight : Array[tuple[elem_idx, gll_idx, gll_idx], Float]
+      Positive weight, in the constrained space.
+  grid : `SpectralElementGrid`
+      Non-conforming grid (``"mortar" in grid``).
+  num_iter : int, optional
+      Number of conjugate-gradient iterations (fixed, for JIT and AD).
+
+  Returns
+  -------
+  x : Array[tuple[elem_idx, gll_idx, gll_idx], Float]
+      The weighted projection, in the constrained space.
+  """
+  W = grid["mass_matrix"]
+
+  def dot(a, b):
+    return jnp.sum(W * a * b)
+
+  def apply_a(x):
+    return project_scalar_mortar(weight * x, grid)
+
+  def precondition(r):
+    return project_scalar_mortar(r / weight, grid)
+
+  b = project_scalar_mortar(weight * f, grid)
+  x = precondition(b)
+  r = b - apply_a(x)
+  z = precondition(r)
+  p = z
+  rz = dot(r, z)
+  # once converged, the residual products reach roundoff and their ratios
+  # overflow; below this floor (relative to the right-hand side) the updates stop
+  floor = (jnp.finfo(b.dtype).eps ** 2) * dot(b, precondition(b))
+
+  def iteration(carry, _):
+    x, r, p, rz = carry
+    ap = apply_a(p)
+    pap = dot(p, ap)
+    active = (rz > floor) & (pap > floor)
+    alpha = jnp.where(active, rz / jnp.where(active, pap, 1.0), 0.0)
+    x = x + alpha * p
+    r = r - alpha * ap
+    z = precondition(r)
+    rz_new = dot(r, z)
+    beta = jnp.where(active, rz_new / jnp.where(active, rz, 1.0), 0.0)
+    return (x, r, z + beta * p, rz_new), None
+
+  # a scan, not a Python loop: the PCG body is traced once, which keeps the
+  # non-hydrostatic step (several weighted projections per stage) compilable by XLA
+  (x, _, _, _), _ = _be.scan(iteration, (x, r, p, rz), jnp.arange(num_iter))
+  return x
+
+
 def init_mortar_projection_matrix(grid):
   """
   Explicit sparse ``P_h`` of a non-conforming grid, built on the host.

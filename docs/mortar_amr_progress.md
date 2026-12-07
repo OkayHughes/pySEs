@@ -331,6 +331,8 @@ day) suggests the CAM-SE `dry_air` tracer is involved.
 
 ### Energy audit (report only, not implemented)
 
+Superseded: the projections are now implemented; see *Phase 5 follow-up* below.
+
 HOMME nonhydrostatic, with `eval_energy_quantities`: W-integrated imbalance of each exchange pair.
 
 - **Uniform grids.** Every pair is at about 1e-15. Total dE/dt is 1.4e-15 (`ne = 3`) and 3.7e-16
@@ -357,7 +359,8 @@ None of this is implemented. It needs sign-off.
 | `test_mortar_tracers_3d.py` | 4 passed | 4 passed | 4 passed |
 
 **torch with `torch.compile` on (the backend's default outside the test suite) is wrong on
-refined grids: this is open.**
+refined grids.** Diagnosed and worked around in *Phase 5 follow-up*; the analysis below is
+superseded.
 
 - **In the model.** On the refined `ne = 3` sphere, HOMME hydrostatic, two steps:
   - eager: `max|q − 1|` 1.4e-13, tracer mass at roundoff;
@@ -402,7 +405,7 @@ Passed:
 - the HOMME baroclinic wave to day 9;
 - `q = 1` with hyperviscosity off.
 
-Not passed:
+Not passed (items 1, 2 and 4 are resolved in *Phase 5 follow-up*):
 1. **`q = 1` to 1e-12 with hyperviscosity on.** The cause is the pre-existing `d_mass_scale` bug in
    `calc_hypervis_tend_tracer`, which also breaks `q = 1` on uniform grids. The refined grid is
    no worse than the uniform ones at `ne = 15`.
@@ -412,6 +415,214 @@ Not passed:
    is pre-existing, not from the assembly: the passive tracers conserve to 3e-14.
 4. **torch with `torch.compile` on gives wrong tracers on refined grids** (see Backends above).
    Eager torch, which is what the test matrix runs, passes.
+
+## Phase 5 follow-up: hyperviscosity, CAM-SE form, energy, torch
+
+Uncommitted after `e6d78fd`; committed together with this section.
+
+### `q = 1` with hyperviscosity on (fixed, on all grids)
+
+Two bugs, both pre-existing and present on conforming grids too:
+
+1. **`calc_hypervis_tend_tracer` ignored `d_mass_scale`.** It now follows HOMME:
+   - it diffuses `q · X`, where `X = d_mass_avg − d_mass_ref(φ_s) + d_mass_ref(φ_s = 0)`, so the
+     biharmonic of `X` equals the dynamics' `d_mass` biharmonic
+     (`hyperviscosity.py:eval_hypervis_terms` now adds the flat reference);
+   - it applies the operators in the dynamics' order: tensor Laplacian, projection, Laplacian;
+   - it returns the `q = 1` tendency, which the limiter's layer mass then receives unprojected.
+2. **The sponge layer had no tracer counterpart.** The dynamics' sponge diffuses `d_mass` on the
+   top levels, but the tracers never saw it. The new `calc_sponge_tend_tracer` applies
+   `ν_top · ramp · lap(q · X_s)`, where `X_s` is the layer mass averaged over the sponge substeps
+   (`advance_sponge_euler(..., return_d_mass_avg=True)`).
+
+With only fix 1, `q = 1` got worse (3.3e-4), and the error was confined to the 5 sponge levels.
+Fix 2 removed it.
+
+`max|q − 1|`, `ne = 3`, 3 steps, hyperviscosity and sponge on:
+
+| Model | Uniform | Refined |
+|---|---|---|
+| HOMME hydrostatic | 1.37e-13 | 1.44e-13 |
+| HOMME non-hydrostatic | 1.43e-13 | 1.57e-13 |
+| CAM-SE | 1.41e-13 | 1.68e-13 |
+
+Before the fix: 7e-5 uniform, 7e-4 refined. `test_mortar_tracers_3d.py::test_mass_and_constant_tracer`
+now runs with hyperviscosity both on and off.
+
+### CAM-SE: the temperature form is the default
+
+`cam_se_dynamics_form` now defaults to `"T"` on conforming and mortar grids alike. The
+`cam_se_stable` models keep θ_d. Baroclinic wave `ne = 15`, 9 days, with the hyperviscosity fix:
+
+| Form | Coarse `ne = 15` | Fine `ne = 30` | Refined |
+|---|---|---|---|
+| T | day 9 | day 9 | day 9, 0 relaxations, bound violation 5.6e-16 |
+| θ_d | day 9 | NaN, days 5–6 | NaN, days 3–4 |
+
+At day 9, the refined T-form run against fine gives ps rel l2 8.3e-4 and vorticity rel l2 0.274
+(coarse: 0.642). The CAM-SE failure in Gate 5 came from the θ_d form, not from the mortar
+coupling.
+
+### Energy: projections for the full system
+
+`dE/dt = Σ ⟨∂E/∂x, P_h(tend_x)⟩`. `P_h` is W-self-adjoint, so this equals
+`Σ ⟨P_h(∂E/∂x), tend_x⟩`. Each conforming identity therefore holds again once every product that
+is differentiated, or paired with a divergence, is itself in `V_h`. The projections are
+implemented behind `"mortar" in h_grid`, in each model's `init_mortar_variables`:
+
+- **HOMME** (`homme/explicit_terms.py`):
+  - `F = P(d_mass u)` in continuity, the interface velocities, vorticity and the tracer flux;
+  - `P(KE)`, and `P(mid(w²)/2)` (non-hydrostatic);
+  - `π̂ = P(Π)`, `θ̂ = P(θ_v)` and `Ŝ = P(θ_v Π)` in the split pressure gradient; the Θ equation
+    uses `−½[div(θ_v F) + (Ŝ/π̂) div F + F · grad θ̂]`;
+  - hydrostatic: `grad P(φ_i)`; non-hydrostatic: `μ̃ = P(μ m_i)/m_i`;
+  - the `w` tendency goes through the interface-mass-weighted projection `P_ω`
+    (`local_assembly.py:project_scalar_weighted_mortar`). `P_ω` finds `x ∈ V_h` with
+    `P(ω x) = P(ω f)`, solved by PCG, which reaches roundoff in about 4 iterations. It keeps every
+    `w` pairing pointwise, so the buoyancy exchange closes.
+- **CAM-SE, T form** (`cam_se/explicit_terms.py`): `F = P(d u)`, `F_p = P(dp u)`, `P(KE)` and
+  `P(φ)`, plus the T-equation correction `(φ̂ − φ)(−div F_p)/(cp dp)`.
+- **CAM-SE, θ_d form** (`cam_se/explicit_terms_theta.py`): HOMME's hydrostatic set, namely `F`,
+  `P(KE) + P(φ)`, `P(Π_d)`, `P(θ_v Π_d)`, `P(θ_d Π_d)`, `P(θ_v)` and `P(θ_d)`. ω and ω_d use the
+  projected fluxes, so the ω source stays pointwise zero when the air is dry.
+- **State constraints.** The following steps are pointwise and nonlinear, so their output leaves
+  `V_h`. Each is now projected back:
+  - `phi_surf` (and `grad_phi_surf`) in `constrain_initial_state`; without this the energy
+    budget does not close;
+  - the state after vertical remap (`project_dynamics`);
+  - the vertically implicit solve: `w_i` through `P_ω`, `phi_i` through `P_h`;
+  - the lower-boundary correction (`correct_state`, via `enforce_conservation`): the lowest-level
+    `u` weighted by `d_mass` and the surface `w` weighted by the interface mass, both through
+    `P_ω`, which can only remove energy.
+
+Relative `dE/dt` (`|Σ| / Σ|·|` over the exchange terms), `ne = 3`, balanced wave with a mountain
+plus a random perturbation, dry:
+
+| Model | Uniform | Refined, before | Refined, after |
+|---|---|---|---|
+| HOMME hydrostatic | 3e-16 | 1.9e-4 | 2.2e-16 |
+| HOMME non-hydrostatic | 3e-16 | 6.0e-6 | 1.9e-16 |
+| CAM-SE T, basic PGF | 3e-16 | 2.0e-4 | 1.7e-16 |
+| CAM-SE T, `grad_exner` | 2.6e-6 | 1.9e-4 | 1.6e-6 |
+| CAM-SE T, `corrected_grad_exner` | 2.9e-6 | 1.9e-4 | 2.0e-6 |
+| CAM-SE θ_d | 4.7e-17 | 2.9e-4 | 6.3e-17 |
+
+The two Exner pressure-gradient options are not exact on a conforming grid either; refinement
+no longer adds to their error. Not covered:
+- the moist terms (the θ_d ω source and loading force), which do not conserve energy on
+  conforming grids either;
+- hyperviscosity, which is dissipative by design.
+
+Tests: `tests/fast_tests/dynamical_cores_tests/test_mortar_energy_3d.py`. It checks:
+- every budget ≤ 1e-13, and the Exner forms ≤ 1.5 × their uniform value;
+- that `P_ω` is correct and converged;
+- that the non-hydrostatic state stays in `V_h` after a full step.
+
+### torch with `torch.compile`
+
+The wrong tracers come from Inductor (torch 2.12) CPU bugs. Both bugs are in the 2-D tiled,
+vectorised kernels that Inductor emits for an `index_add` vmapped over a short trailing axis (the
+levels). Neither appears with one thread, which is why the 1-core login node did not show them.
+
+1. **Strided index tensors are mis-addressed.** Four mortar index tables were column views of
+   `(..., 3)` arrays (strides `(12, 3)`). In the generated scatter kernel, the atomic-add address
+   is `x0 + 2·x0_inner` instead of `x0 + x0_inner`. The result is wrong sums and heap corruption
+   (`corrupted double-linked list`, segfaults). Fixed at the source: `mortar_tables._split` now
+   stores each component contiguously. With that fix the edge scatter is exact at 3 and 30 levels.
+2. **Other scatters in the defect-correction loop are still wrong**, even with contiguous indices:
+   - at 3 levels, the masked tail loop is wrong (batch 3 < vector width 8);
+     `cpp.enable_loop_tail_vec = False` fixes this case;
+   - at 30 levels, the defect-correction iterate is still off by O(1) even with that setting.
+
+Rather than chase further codegen bugs, `assemble_tracer_fct` is now wrapped with a new backend
+hook, `jit_eager_on_torch`. On NumPy and JAX it is ordinary `jit`. On torch it is
+`torch.compiler.disable`: a graph break, so the assembly runs eagerly inside the compiled step
+while the rest of the step stays compiled.
+
+There was also a third bug. Before the defensive changes below, the standalone compiled
+`project_scalar` call in `constrain_initial_state` segfaulted intermittently (1 in 2 runs). Its
+input was a strided slice, `grad[..., comp]`, with symbolic stride `s32`. The final torch
+configuration therefore has three parts:
+
+- contiguous mortar index tables (`mortar_tables._split`);
+- the torch `jit` wrapper copies any non-contiguous tensor argument to contiguous, eagerly,
+  before it enters a compiled graph;
+- `torch._inductor.config.cpp.enable_loop_tail_vec = False`, set by the torch backend when
+  compile is on. This makes tails scalar loops; it is global, so conforming compiled kernels
+  change too. torch is not bitwise reproducible anyway (Phase 4).
+
+This is in addition to `assemble_tracer_fct` running eagerly via `jit_eager_on_torch`.
+
+Results, refined `ne = 3`, HOMME hydrostatic, first coupling step, `OMP_NUM_THREADS=32`:
+
+| | constant tracer `max|q − 1|` | compiled vs eager (relative, all fields) | segfaults |
+|---|---|---|---|
+| before | 5.04 | tracers O(1) | sometimes |
+| after, 4 runs on a compute node | 9.7e-14 every run | tracers 1.2e-13, dynamics 8.0e-14 (identical across runs) | none |
+
+With compile on, `test_mortar_tracers_3d.py`, `test_mortar_tracer_assembly.py` and
+`test_mortar_energy_3d.py` give 18 passed and 4 failed. All 4 failures are the pre-existing Dynamo
+error `AttributeError: 'NoneType' object has no attribute 'item'`, raised at a graph-break resume
+point in `advance_tracers_rk2`. None is a wrong number. This is the same error that fails 8
+conforming tests under compile on `e7431bc`. I have not fixed it. The graph break that
+`jit_eager_on_torch` adds may make it more frequent.
+
+### Tests
+
+All runs below were on Derecho CPU nodes.
+
+- **NumPy.** `run_test_matrix.py --exclude-slow numpy` passes: 378 passed, 85 skipped. After the
+  θ_d and index-table changes, the CAM-SE, tracer, mesh-generation and `operations_2d`
+  directories were rerun: 206 passed, 5 skipped. The energy file passes (6 passed). Of the 5
+  slow `test_run_model.py` tests, the two shorter ones pass. The three mountain-wave tests did
+  not finish inside one hour on one process each, so they are not checked.
+- **torch, eager** (`PYSES_JIT_COMPILE=0`, as in the test matrix). 454 passed, 7 skipped. The
+  only 2 failures were in the new energy test itself: `pc["cp"]` is a torch scalar there, which
+  turned a product into a tensor. After that fix, the energy and 3-D tracer files give 12 passed.
+- **torch, compiled.** See *torch with `torch.compile`* above.
+- **JAX.** Every mortar 3-D test passes when each test runs in its own process: 12 of 12 from
+  `test_mortar_energy_3d.py` and `test_mortar_tracers_3d.py`. The 2-D mortar, `operations_2d` and
+  mesh-generation tests give 192 passed, 3 skipped.
+  - In one process, the JAX suite still aborts inside XLA's CPU compiler
+    (`backend_compile_and_load`), or fails with `INTERNAL: Failed to materialize symbols`. This
+    happens on the clean `e6d78fd` worktree too, at the same point, so it is the pre-existing XLA
+    CPU problem described under *Backends* below.
+  - One JAX failure was mine. With the PCG of `P_ω` unrolled in Python, the non-hydrostatic
+    mortar step held about 400 inlined projections, and XLA's CPU compiler aborted on it even
+    when run alone. The PCG now runs as a backend `scan`, and the three lower-boundary
+    projections go through one vmapped call. With that change the test passes on JAX (5 min).
+    The torch-eager rerun after it gives 34 passed, 1 skipped.
+  - Whole files in one process: `test_mortar_energy_3d.py` 6 passed and
+    `test_mortar_tracer_assembly.py` 10 passed. `test_mortar_tracers_3d.py` compiles four full
+    coupling steps; the clean worktree passes it, but with this change's larger tracer step the
+    third compile tripped the same XLA abort. An autouse fixture now calls `jax.clear_caches()`
+    after each test on JAX, and with it the file passes: 6 passed.
+
+### Baroclinic wave with the energy projections
+
+The refined `ne = 15` runs were repeated with every change above (JAX, one A100, 9 days). The
+coarse and fine references are unchanged from before:
+
+| Run | Reaches | ps rel l2 vs fine (NH) | vort850 rel l2 vs fine (NH) | Relaxations | Bound violation | `max|q − 1|`, constant tracer |
+|---|---|---|---|---|---|---|
+| HOMME hydrostatic | day 9 | 7.47e-4 (1.61e-4) | 0.276 (0.160) | 0 (was 673,932) | 5.6e-16 | 8.9e-12 (was 4.4e-4) |
+| CAM-SE T | day 9 | 8.32e-4 (1.99e-4) | 0.274 (0.156) | 0 | 5.6e-16 | 9.1e-12 |
+| CAM-SE θ_d | day 9 (was NaN, days 3–4) | n/a | n/a | 0 | 5.6e-16 | 7.1e-12 |
+
+- Coarse against fine is 1.14e-3 / 0.647 (HOMME) and 1.25e-3 / 0.642 (CAM-SE). The energy
+  projections leave the refined error unchanged, as expected for a roundoff-level change to the
+  budget.
+- Passive-tracer mass drift over the whole run is 1.2e-13 to 1.4e-13.
+- `max|q − 1|` of 9e-12 after 9072 assembly stages is accumulated roundoff, about 1e-15 per
+  stage. It is above the ≤ 1e-12 written in the gate, which was set for a few steps. Over a few
+  steps the value is 1.4e-13 to 1.7e-13 (see the `q = 1` table above).
+- The θ_d form now survives the refined run, but its day-9 minimum ps is 926 hPa, against
+  964 hPa (HOMME) and 962 hPa (CAM-SE T). There is no θ_d reference: the uniform `ne = 30` θ_d
+  run fails without any mortar code. I do not consider the θ_d form fixed; T remains the default.
+- HOMME non-hydrostatic refined reaches day 9: min ps 964.2 hPa, 0 relaxations, bound violation
+  5.6e-16, `max|q − 1|` 9.0e-12. The first attempt produced no output inside the hour. With the
+  PCG unrolled, the step took too long to compile; after the `scan` change the run takes 54 min
+  of wall time. There is no non-hydrostatic `ne = 30` reference, so no error norm is given.
 
 ## Backends
 
@@ -503,3 +714,19 @@ regression. Every mortar test passes on JAX.
     or `b_min`/`b_max` on a Γ copy, or the edge unknowns with positive weight on a dependent node.
     An earlier one-hop neighbourhood check was too strict: a Bernstein unknown's support spans its
     whole master edge, so that check reported 3.8e-6 at `ne = 15` where nothing was violated.
+16. **Conforming behaviour changed in three places, on request.**
+    - The tracer hyperviscosity now uses `d_mass_scale` and has a sponge counterpart.
+    - The CAM-SE default form is `"T"`.
+    - The torch backend, with compile on, sets `cpp.enable_loop_tail_vec = False` and passes
+      contiguous inputs to compiled graphs.
+
+    Everything else stays behind `"mortar" in grid`.
+17. **`P_ω`, a weighted projection.** The plan's `P_h` alone cannot make the non-hydrostatic `w`
+    pairings exact, because the interface mass times `w` is not in `V_h`.
+    `project_scalar_weighted_mortar` solves `P(ω x) = P(ω f)` for `x ∈ V_h` by PCG. It is used
+    for the `w` tendency, the implicit solve's `w` and the lower-boundary correction.
+18. **The state is re-projected after each pointwise nonlinear step.** These are the vertical
+    remap, the vertically implicit solve and the lower-boundary correction. `phi_surf` is projected
+    once, at initialisation.
+19. **`assemble_tracer_fct` is not compiled on torch** (`jit_eager_on_torch`), to work around
+    Inductor CPU miscompiles. On NumPy and JAX it is jitted as before.

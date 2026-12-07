@@ -152,9 +152,11 @@ def advance_tracers(tracers,
   if tracer_consist_hypervis is not None:
     d_mass_hypervis_tend = tracer_consist_hypervis["d_mass_hypervis_tend"]
     d_mass_hypervis_avg = tracer_consist_hypervis["d_mass_hypervis_avg"]
+    d_mass_sponge_avg = tracer_consist_hypervis.get("d_mass_sponge_avg")
   else:
     d_mass_hypervis_tend = None
     d_mass_hypervis_avg = None
+    d_mass_sponge_avg = None
   stacked_tracers, tracer_names = flatten_tracers(tracers, model)
   stacked_tracer_mass = stacked_tracers * d_mass_init[jnp.newaxis, :, :, :, :]
   stacked_tracer_mass_out = advance_tracers_rk2(stacked_tracer_mass,
@@ -167,7 +169,8 @@ def advance_tracers(tracers,
                                                 timestep_config,
                                                 dims,
                                                 d_mass_hypervis_tend=d_mass_hypervis_tend,
-                                                d_mass_hypervis_avg=d_mass_hypervis_avg)
+                                                d_mass_hypervis_avg=d_mass_hypervis_avg,
+                                                d_mass_sponge_avg=d_mass_sponge_avg)
   stacked_tracer_out = stacked_tracer_mass_out / d_mass_end[jnp.newaxis, :, :, :, :]
   return ravel_tracers(stacked_tracer_out, tracer_names, model)
 

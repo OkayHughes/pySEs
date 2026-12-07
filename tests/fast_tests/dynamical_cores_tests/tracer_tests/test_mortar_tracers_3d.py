@@ -7,6 +7,7 @@ smooth field) runs a few coupling steps on a refined ``ne = 3`` sphere.
 Tracer mass is measured against the remapped layer mass: the yielded state
 carries remapped tracers and not-yet-remapped dynamics.
 """
+import os
 import numpy as np
 import pytest
 
@@ -34,10 +35,24 @@ def _host(x):
   return np.asarray(to_host(x))
 
 
-def _setup(model, grid, dims):
+@pytest.fixture(autouse=True)
+def _release_xla_executables():
+  """
+  Drop compiled executables after each test on JAX. Each test compiles a full
+  coupling step; after a few of them in one process XLA's CPU compiler aborts
+  (the pre-existing problem of ``docs/mortar_amr_progress.md``, Backends),
+  although every test passes on its own.
+  """
+  yield
+  if os.environ.get("PYSES_BACKEND", "numpy").strip().lower() == "jax":
+    import jax
+    jax.clear_caches()
+
+
+def _setup(model, grid, dims, hypervis_type=hypervis_opts.none):
   v_grid = init_vertical_grid(cam30["hybrid_a_i"], cam30["hybrid_b_i"], cam30["p0"], model)
   physics_config, diffusion_config, timestep_config = init_default_config(3, grid, v_grid, dims, model,
-                                                                          hypervis_type=hypervis_opts.none)
+                                                                          hypervis_type=hypervis_type)
   state = init_baroclinic_wave_state(grid, v_grid, physics_config, init_baroclinic_wave_config(model_config=physics_config),
                                      dims, model, moist=True, pert_type=perturbation_opts.exponential)
   ones = jnp.ones_like(state["dynamics"]["d_mass"])
@@ -63,10 +78,12 @@ def refined():
   return init_refined_cubed_sphere(3, 4, {4: 1, 8: 1, 20: 1})
 
 
+@pytest.mark.parametrize("hypervis_type", [hypervis_opts.none, hypervis_opts.variable_resolution])
 @pytest.mark.parametrize("model", [models.homme_hydrostatic, models.cam_se])
-def test_mass_and_constant_tracer(refined, model):
+def test_mass_and_constant_tracer(refined, model, hypervis_type):
+  """With hyperviscosity on, the tracers follow the layer mass's hyperviscosity and sponge."""
   grid, dims = refined
-  v_grid, physics_config, diffusion_config, timestep_config, state = _setup(model, grid, dims)
+  v_grid, physics_config, diffusion_config, timestep_config, state = _setup(model, grid, dims, hypervis_type)
   stats = {"violation": 0.0, "calls": 0}
 
   def sink(relaxations, alpha_flux, abs_flux, violation):

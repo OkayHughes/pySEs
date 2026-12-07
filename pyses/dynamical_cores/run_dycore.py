@@ -19,6 +19,8 @@ from .mass_coordinate import d_mass_to_surface_mass, surface_mass_to_midlevel_ma
 from .physics_dynamics_coupling import coupling_types
 from .tracer_advection.eulerian_spectral import advance_tracers, constrain_tracers_mortar
 from .model_state import project_dynamics
+from ..operations_2d.local_assembly import project_scalar
+from ..operations_2d.operators import horizontal_gradient
 from .model_info import cam_se_models, cam_se_stable_models
 from functools import partial
 _be = _get_backend()
@@ -106,6 +108,10 @@ def _advance_coupling_step(state_in,
                                       len(v_grid["hybrid_b_m"]),
                                       model,
                                       smooth_search_tau=timestep_config.get("remap_search_tau"))
+      if "mortar" in h_grid:
+        # the column remap is pointwise and nonlinear: on a non-conforming grid
+        # its output leaves the constrained space (d_mass, linear in ps, does not)
+        dynamics_state = project_dynamics(dynamics_state, h_grid, dims, model)
     tracer_consist_init = {"d_mass_init": 1.0 * dynamics_state["d_mass"]}
     if dribble_dynamics and physics_forcing is not None:
       dynamics_state = sum_dynamics_series([dynamics_state, physics_forcing["dynamics"]],
@@ -129,10 +135,10 @@ def _advance_coupling_step(state_in,
     # bound value always reaches advance_tracers.  The old dynamics_next/state
     # swap is subsumed by the scan carry.
     dyn_scale = 1.0 / timestep_config["dynamics_subcycle"]
-    # T-based CAM-SE advances in the theta_d ("_stable") variant unless the
-    # timestep config selects the temperature form.
+    # T-based CAM-SE advances in the temperature form unless the timestep
+    # config selects the theta_d ("_stable") variant.
     advance_in_theta_d = (model in cam_se_models and model not in cam_se_stable_models
-                          and timestep_config.get("cam_se_dynamics_form", "theta_d") == "theta_d")
+                          and timestep_config.get("cam_se_dynamics_form", "T") == "theta_d")
 
     def _one_dyn_subcycle(dynamics_state):
       if model in cam_se_models:
@@ -187,13 +193,17 @@ def _advance_coupling_step(state_in,
                                                                       dims,
                                                                       model)
         if "sponge_layer" in diffusion_config.keys():
-          dynamics_next = advance_sponge_euler(dynamics_next,
-                                               h_grid,
-                                               physics_config,
-                                               diffusion_config,
-                                               timestep_config,
-                                               dims,
-                                               model)
+          # the tracers repeat the sponge's layer-mass diffusion, so q = 1 stays 1
+          dynamics_next, d_mass_sponge_avg = advance_sponge_euler(dynamics_next,
+                                                                  h_grid,
+                                                                  physics_config,
+                                                                  diffusion_config,
+                                                                  timestep_config,
+                                                                  dims,
+                                                                  model,
+                                                                  return_d_mass_avg=True)
+          if tracer_consist_visc is not None:
+            tracer_consist_visc = {**tracer_consist_visc, "d_mass_sponge_avg": d_mass_sponge_avg}
       if "d_mass_tracer" in diffusion_config.keys() or "disable_diffusion" in diffusion_config.keys():
         tracer_consist_visc = None
       return dynamics_next, tracer_consist_dyn, tracer_consist_visc
@@ -261,7 +271,7 @@ _COUPLING_STATIC_ARGNAMES = ["model", "dims", "timestep_config"]
 advance_coupling_step = partial(jit, static_argnames=_COUPLING_STATIC_ARGNAMES)(_advance_coupling_step)
 
 
-def constrain_initial_state(state_in, h_grid, dims, model):
+def constrain_initial_state(state_in, h_grid, dims, model, physics_config=None):
   """
   Move an initial state into the constrained space of a non-conforming grid.
 
@@ -272,12 +282,19 @@ def constrain_initial_state(state_in, h_grid, dims, model):
   The dynamics fields are projected once and every tracer goes through the
   bound-preserving assembly once. The state is returned unchanged on conforming grids.
 
+  The surface geopotential is projected too: the energy budget pairs it with
+  the projected mass divergence (``docs/mortar_amr_handoff.md`` section 2.6).
+  Its gradient is recomputed from the projected field when ``physics_config``
+  is given.
+
   Parameters
   ----------
   state_in : model state dict
   h_grid : `SpectralElementGrid`
   dims : frozendict[str, int]
   model : model_info.models
+  physics_config : dict or None, optional
+      Supplies ``radius_earth`` for the recomputed ``grad_phi_surf``.
 
   Returns
   -------
@@ -287,7 +304,14 @@ def constrain_initial_state(state_in, h_grid, dims, model):
     return state_in
   dynamics = {**state_in["dynamics"], **project_dynamics(state_in["dynamics"], h_grid, dims, model)}
   tracers = constrain_tracers_mortar(state_in["tracers"], dynamics["d_mass"], h_grid, dims, model)
-  return wrap_model_state(dynamics, state_in["static_forcing"], tracers)
+  static_forcing = dict(state_in["static_forcing"])
+  phi_surf = project_scalar(static_forcing["phi_surf"], h_grid, dims)
+  static_forcing["phi_surf"] = phi_surf
+  if physics_config is not None:
+    grad = horizontal_gradient(phi_surf, h_grid, a=physics_config["radius_earth"])
+    static_forcing["grad_phi_surf"] = jnp.stack([project_scalar(grad[..., comp], h_grid, dims)
+                                                 for comp in range(2)], axis=-1)
+  return wrap_model_state(dynamics, static_forcing, tracers)
 
 
 def validate_custom_configuration(state_in,
@@ -390,7 +414,7 @@ def init_simulator(h_grid,
     step_fn = advance_coupling_step
 
   def simulator(state_in, physics_forcing=None):
-    state_n = constrain_initial_state(state_in, h_grid, dims, model)
+    state_n = constrain_initial_state(state_in, h_grid, dims, model, physics_config=physics_config)
     t = 0.0
     step_idx = 0
     while True:

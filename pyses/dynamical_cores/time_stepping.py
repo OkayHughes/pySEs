@@ -6,7 +6,9 @@ from .cam_se.explicit_terms import eval_explicit_tendency as eval_explicit_tende
 from .cam_se.explicit_terms_theta import eval_explicit_tendency as eval_explicit_tendency_se_theta
 from .shallow_water_3d.explicit_terms import eval_explicit_tendency as eval_explicit_tendency_sw
 from .homme.implicit_terms import calc_implicit_update, advance_buoyancy_explicit
-from .homme.explicit_terms import correct_state
+from .homme.explicit_terms import correct_state, project_w_tendency, interface_mass
+from .utils_3d import midlevel_to_interface
+from ..operations_2d.local_assembly import project_scalar_mortar, project_scalar_weighted_mortar
 from .hyperviscosity import eval_hypervis_terms, advance_sponge_layer, scalar_harmonic_3d
 from ..operations_2d.horizontal_grid import eval_cfl
 from ..mpi.global_communication import global_sum
@@ -111,7 +113,8 @@ def enforce_conservation(dynamics,
                          static_forcing,
                          dt,
                          physics_config,
-                         model):
+                         model,
+                         h_grid=None):
   """
   Apply model-specific energy/mass conservation corrections after a dynamics step.
 
@@ -131,6 +134,11 @@ def enforce_conservation(dynamics,
       Physics configuration dict.
   model : model_info.models
       Model identifier.
+  h_grid : SpectralElementGrid, optional
+      Horizontal grid. The non-hydrostatic correction is pointwise, so on a
+      mortar grid (``"mortar" in h_grid``) its lowest-level wind and surface
+      ``w`` leave the constrained space; they go back through the projections
+      weighted by their kinetic-energy masses, which can only remove energy.
 
   Returns
   -------
@@ -141,7 +149,39 @@ def enforce_conservation(dynamics,
     dynamics_conserve = dynamics
   else:
     dynamics_conserve = correct_state(dynamics, static_forcing, dt, physics_config, model)
+    if model not in hydrostatic_models and h_grid is not None and "mortar" in h_grid:
+      dynamics_conserve = _project_lower_boundary(dynamics_conserve, h_grid)
   return dynamics_conserve
+
+
+def _project_lower_boundary(dynamics, h_grid):
+  """
+  Put the lowest-level wind and the surface ``w`` of a mortar-grid state back
+  in the constrained space, weighted by ``d_mass`` and the interface mass.
+
+  Parameters
+  ----------
+  dynamics : dict[str, Array]
+      Non-hydrostatic dynamics state; only the lowest level is off the space.
+  h_grid : SpectralElementGrid
+      Non-conforming horizontal grid.
+
+  Returns
+  -------
+  dynamics_out : dict[str, Array]
+  """
+  u, w, d_mass = dynamics["horizontal_wind"], dynamics["w_i"], dynamics["d_mass"]
+  m_surf = interface_mass(midlevel_to_interface(d_mass))[:, :, :, -1]
+  # one vmapped call for the two wind components and w, so the step holds one copy
+  fields = jnp.stack((u[:, :, :, -1, 0], u[:, :, :, -1, 1], w[:, :, :, -1]), axis=-1)
+  weights = jnp.stack((d_mass[:, :, :, -1], d_mass[:, :, :, -1], m_surf), axis=-1)
+  projected = _be.vmap(partial(project_scalar_weighted_mortar, grid=h_grid),
+                       in_axes=(-1, -1), out_axes=-1)(fields, weights)
+  u_low, w_surf = projected[..., 0:2], projected[..., 2]
+  dynamics_out = dict(dynamics)
+  dynamics_out["horizontal_wind"] = jnp.concatenate((u[:, :, :, :-1, :], u_low[:, :, :, None, :]), axis=-2)
+  dynamics_out["w_i"] = jnp.concatenate((w[:, :, :, :-1], w_surf[:, :, :, None]), axis=-1)
+  return dynamics_out
 
 
 # Fraction of the measured hyperviscosity stability limit used as the
@@ -297,7 +337,7 @@ def init_timestep_config(dt_coupling,
                          physics_dynamics_coupling=coupling_types.none,
                          print_cfl=DEBUG,
                          remap_search_tau=None,
-                         cam_se_dynamics_form="theta_d",
+                         cam_se_dynamics_form="T",
                          limiter_tau=None,
                          limiter_tau_A=None):
   """
@@ -358,10 +398,12 @@ def init_timestep_config(dt_coupling,
       mixing ratio times scaled mass; ``None`` derives it from
       ``limiter_tau`` and a typical scaled mass. Ignored unless
       ``limiter_tau`` is set.
-  cam_se_dynamics_form : {"theta_d", "T"}, optional
-      Which formulation advances T-based CAM-SE dynamics: the theta_d
-      (``_stable``) variant (default, key omitted from the config) or the
-      temperature form of ``cam_se/explicit_terms.py``.
+  cam_se_dynamics_form : {"T", "theta_d"}, optional
+      Which formulation advances T-based CAM-SE dynamics: the temperature form
+      of ``cam_se/explicit_terms.py`` (default, key omitted from the config) or
+      the theta_d (``_stable``) variant. The theta_d form goes unstable in the
+      moist baroclinic wave (uniform ne30 between days 5 and 6); the
+      temperature form reaches day 9 at ne15, ne30 and on refined grids.
 
   Returns
   -------
@@ -456,7 +498,7 @@ def init_timestep_config(dt_coupling,
                                                      ad_smoothing=frozendict(smoothing))
   if cam_se_dynamics_form not in ("theta_d", "T"):
     raise ValueError(f"cam_se_dynamics_form must be 'theta_d' or 'T', not {cam_se_dynamics_form!r}")
-  if cam_se_dynamics_form != "theta_d":
+  if cam_se_dynamics_form != "T":
     timestep_config["cam_se_dynamics_form"] = cam_se_dynamics_form
   return frozendict(timestep_config)
 
@@ -528,7 +570,8 @@ def advance_dynamics_euler(dynamics_in,
                                            static_forcing,
                                            dt,
                                            physics_config,
-                                           model)
+                                           model,
+                                           h_grid=h_grid)
   return dynamics_out_cont, tracer_consist
 
 
@@ -622,14 +665,15 @@ def advance_hypervis_euler(dynamics,
   return state_out, tracer_consist_total
 
 
-@partial(jit, static_argnames=["dims", "model", "timestep_config"])
+@partial(jit, static_argnames=["dims", "model", "timestep_config", "return_d_mass_avg"])
 def advance_sponge_euler(dynamics,
                          h_grid,
                          physics_config,
                          diffusion_config,
                          timestep_config,
                          dims,
-                         model):
+                         model,
+                         return_d_mass_avg=False):
   """
   Advance the dynamics state through all sponge-layer sub-steps.
 
@@ -652,29 +696,39 @@ def advance_sponge_euler(dynamics,
       Grid dimension tuple; static JIT argument.
   model : model_info.models
       Model identifier; static JIT argument.
+  return_d_mass_avg : bool, optional
+      Also return the layer mass averaged over the sub-steps (each sub-step's
+      input). The sponge's layer-mass change is linear in it, which is what
+      tracer consistency needs. Static JIT argument.
 
   Returns
   -------
   dynamics_out : dict[str, Array]
       Dynamics state after all sponge-layer sub-steps.
+  d_mass_avg : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      Only if ``return_d_mass_avg``.
   """
   # sponge_subcycle is a static config value; the empty-loop guard is resolved
   # at trace time, and the sub-cycles otherwise run through ``scan`` so the body
   # compiles once instead of unrolling ``sponge_subcycle`` copies.
   if timestep_config["sponge_subcycle"] == 0:
-    return dynamics
+    return (dynamics, 1.0 * dynamics["d_mass"]) if return_d_mass_avg else dynamics
 
-  def _sponge_step(dynamics_out, _):
-    return advance_sponge_layer(dynamics_out,
-                                timestep_config["sponge"]["dt"],
-                                h_grid,
-                                physics_config,
-                                diffusion_config,
-                                dims,
-                                model), None
+  def _sponge_step(carry, _):
+    dynamics_out, d_mass_sum = carry
+    d_mass_sum = d_mass_sum + dynamics_out["d_mass"]
+    return (advance_sponge_layer(dynamics_out,
+                                 timestep_config["sponge"]["dt"],
+                                 h_grid,
+                                 physics_config,
+                                 diffusion_config,
+                                 dims,
+                                 model), d_mass_sum), None
 
-  dynamics_out, _ = _be.scan(_sponge_step, dynamics,
-                             jnp.arange(timestep_config["sponge_subcycle"]))
+  (dynamics_out, d_mass_sum), _ = _be.scan(_sponge_step, (dynamics, jnp.zeros_like(dynamics["d_mass"])),
+                                           jnp.arange(timestep_config["sponge_subcycle"]))
+  if return_d_mass_avg:
+    return dynamics_out, d_mass_sum / timestep_config["sponge_subcycle"]
   return dynamics_out
 
 
@@ -685,7 +739,16 @@ def advance_implicit(dt_implicit,
                       physics_config,
                       model,
                       alpha_dts=None,
-                      dynamics_series=None):
+                      dynamics_series=None,
+                      h_grid=None):
+  """
+  Vertically implicit (HEVI) stage of the non-hydrostatic models; identity for hydrostatic ones.
+
+  The column solve is pointwise and nonlinear, so on a non-conforming grid its
+  output leaves the constrained space. With ``h_grid`` given and ``"mortar"
+  in h_grid``, ``w_i`` goes back through the interface-mass-weighted projection
+  (which only removes vertical kinetic energy) and ``phi_i`` through ``P_h``.
+  """
   if model not in hydrostatic_models:
     if dynamics_series is not None:
       nh_vars_before_implicit = advance_buoyancy_explicit(
@@ -707,6 +770,11 @@ def advance_implicit(dt_implicit,
                                         v_grid,
                                         physics_config,
                                         model)
+    if h_grid is not None and "mortar" in h_grid:
+      dyn_with_imp = dict(dyn_with_imp)
+      dyn_with_imp["w_i"] = project_w_tendency(dyn_with_imp["w_i"], dyn_with_imp["d_mass"], h_grid)
+      dyn_with_imp["phi_i"] = _be.vmap(partial(project_scalar_mortar, grid=h_grid),
+                                       in_axes=-1, out_axes=-1)(dyn_with_imp["phi_i"])
   else:
     dyn_with_imp = dynamics_before_implicit
   return dyn_with_imp
@@ -789,14 +857,16 @@ def advance_dynamics_ullrich_5stage(dynamics_in,
                                        static_forcing,
                                        dt_1,
                                        physics_config,
-                                       model)
+                                       model,
+                                       h_grid=h_grid)
   if horiz_exp_vert_imp:
     dynamics_keep = advance_implicit(dt_1,
                                     dynamics_keep,
                                     static_forcing,
                                     v_grid,
                                     physics_config,
-                                    model)
+                                    model,
+                                    h_grid=h_grid)
 
   dynamics_tend, _ = dynamics_tendency(dynamics_keep,
                                        static_forcing,
@@ -816,14 +886,16 @@ def advance_dynamics_ullrich_5stage(dynamics_in,
                                       static_forcing,
                                       dt_2,
                                       physics_config,
-                                      model)
+                                      model,
+                                      h_grid=h_grid)
   if horiz_exp_vert_imp:
     dynamics_tmp = advance_implicit(dt_2,
                                     dynamics_tmp,
                                     static_forcing,
                                     v_grid,
                                     physics_config,
-                                    model)
+                                    model,
+                                    h_grid=h_grid)
 
   dynamics_tend, _ = dynamics_tendency(dynamics_tmp,
                                        static_forcing,
@@ -843,14 +915,16 @@ def advance_dynamics_ullrich_5stage(dynamics_in,
                                       static_forcing,
                                       dt_3,
                                       physics_config,
-                                      model)
+                                      model,
+                                      h_grid=h_grid)
   if horiz_exp_vert_imp:
     dynamics_tmp = advance_implicit(dt_3,
                                     dynamics_tmp,
                                     static_forcing,
                                     v_grid,
                                     physics_config,
-                                    model)
+                                    model,
+                                    h_grid=h_grid)
 
   dynamics_tend, _ = dynamics_tendency(dynamics_tmp,
                                        static_forcing,
@@ -870,14 +944,16 @@ def advance_dynamics_ullrich_5stage(dynamics_in,
                                       static_forcing,
                                       dt_4,
                                       physics_config,
-                                      model)
+                                      model,
+                                      h_grid=h_grid)
   if horiz_exp_vert_imp:
     dynamics_tmp = advance_implicit(dt_4,
                                     dynamics_tmp,
                                     static_forcing,
                                     v_grid,
                                     physics_config,
-                                    model)
+                                    model,
+                                    h_grid=h_grid)
 
   dynamics_tend, tracer_consist_1 = dynamics_tendency(dynamics_tmp,
                                                       static_forcing,
@@ -911,7 +987,8 @@ def advance_dynamics_ullrich_5stage(dynamics_in,
                                        static_forcing,
                                        3.0 * dt / 5.0,
                                        physics_config,
-                                       model)
+                                       model,
+                                       h_grid=h_grid)
 
   final_state = sum_dynamics_series([dynamics_in,
                                      dynamics_last],
@@ -928,7 +1005,8 @@ def advance_dynamics_ullrich_5stage(dynamics_in,
                                   alpha_dts=[5.0 * dt / 18.0,
                                               dt / 36.0],
                                   dynamics_series=[dynamics_in,
-                                                   dynamics_keep])
+                                                   dynamics_keep],
+                                  h_grid=h_grid)
 
   # The weights match the final stage, u^{n+1} = u^n + (dt/4) F(u^n) +
   # (3 dt/4) F(u^{(4)}), so the flux reproduces this step's mass update.

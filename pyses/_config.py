@@ -124,6 +124,10 @@ class Backend(Protocol):
     def jit(self, func: Callable) -> Callable:
         ...
 
+    def jit_eager_on_torch(self, func: Callable, static_argnames=()) -> Callable:
+        """``jit``, except that torch runs ``func`` eagerly (outside any compiled graph)."""
+        ...
+
     def vmap(self, func: Callable, in_axes=0, out_axes=0) -> Callable:
         ...
 
@@ -254,6 +258,9 @@ class NumpyBackend:
         return x
 
     def jit(self, func, *_, **__):
+        return func
+
+    def jit_eager_on_torch(self, func, static_argnames=()):
         return func
 
     def vmap(self, func, in_axes=0, out_axes=0):
@@ -569,6 +576,9 @@ class JaxBackend:
         if not self._use_jit:
             return func
         return self._jax.jit(func, *args, **kwargs)
+
+    def jit_eager_on_torch(self, func, static_argnames=()):
+        return self.jit(func, static_argnames=static_argnames)
 
     def vmap(self, func, in_axes=0, out_axes=0):
         # The whole point: XLA compiles the mapped body once instead of the
@@ -1191,6 +1201,13 @@ class TorchBackend:
         # test suite — which sweeps many shapes and would pay Dynamo recompiles
         # on every one — disables it with PYSES_JIT_COMPILE=0.
         self._use_jit = _env_bool("PYSES_JIT_COMPILE", default=True)
+        if self._use_jit:
+            # Inductor's C++ backend (torch 2.12) miscompiles masked tail-loop
+            # vectorisation of vmapped index_add kernels whose batch axis is
+            # shorter than the vector width (a few levels): wrong sums, and
+            # heap corruption when multithreaded. Scalar tails avoid it.
+            import torch._inductor.config as _inductor_config
+            _inductor_config.cpp.enable_loop_tail_vec = False
 
         # --- precision (process-wide default so factory functions match) ---
         self._default_dtype = torch.float64 if use_double else torch.float32
@@ -1328,7 +1345,14 @@ class TorchBackend:
 
         def _to_tensor(x):
             if isinstance(x, np.ndarray):
-                return torch_mod.as_tensor(x, device=device)
+                x = torch_mod.as_tensor(x, device=device)
+            # Strided inputs (slices such as grad[..., 0], column views of
+            # index tables) reach Inductor (torch 2.12) as symbolic strides,
+            # and its 2-D tiled CPU gather/scatter kernels mis-address them:
+            # wrong values and segfaults when multithreaded. Copy them here,
+            # eagerly, so every compiled graph sees contiguous inputs.
+            if torch_mod.is_tensor(x) and not x.is_contiguous():
+                x = x.contiguous()
             return x
 
         def _static_key(args, kwargs):
@@ -1367,6 +1391,18 @@ class TorchBackend:
             return compiled(*tree_map(_to_tensor, args),
                             **tree_map(_to_tensor, kwargs))
         return _wrapper
+
+    def jit_eager_on_torch(self, func, static_argnames=()):
+        # For functions Inductor's CPU backend miscompiles (torch 2.12): the
+        # 2-D tiled, vectorised index_add/index_put kernels it generates when a
+        # scatter is vmapped over a short trailing axis mis-address their
+        # operands (wrong sums, and heap corruption when multithreaded). The
+        # mortar tracer assembly (tracer_transport/mortar_fct.py) is one; it is
+        # small, so running it eagerly costs little. Inside a compiled caller
+        # this is a graph break.
+        if not self._use_jit:
+            return func
+        return self._torch.compiler.disable(func, reason="Inductor CPU scatter miscompile")
 
     def vmap(self, func, in_axes=0, out_axes=0):
         # Single-array contract matching jax.vmap, implemented with the real

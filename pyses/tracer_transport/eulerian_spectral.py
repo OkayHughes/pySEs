@@ -231,16 +231,26 @@ def tracer_euler_step(tracer_mass_stacked,
 
 
 @partial(jit, static_argnames=["dims"])
-def calc_hypervis_tend_tracer(tracer_mass, d_mass_scale, grid, dims, dt, physics_config, diffusion_config):
+def calc_hypervis_tend_tracer(tracer_mass, d_mass, d_mass_scale, grid, dims, dt, physics_config, diffusion_config):
   """
   Compute the fourth-order hyperviscosity tendency for a batch of tracer-mass fields.
+
+  As in HOMME's ``euler_step``, the operand is the mixing ratio times a layer
+  mass scale, ``q * d_mass_scale``, so a constant mixing ratio is diffused
+  exactly like ``d_mass_scale``. The operator matches the one the dynamics
+  applies to the layer mass (tensor Laplacian first, projection between the
+  passes), so for ``q = 1`` the tendency is the dynamics' layer-mass
+  hyperviscosity, unprojected. The second return value is that ``q = 1``
+  tendency, for the limiter's layer mass.
 
   Parameters
   ----------
   tracer_mass : Array[tuple[n_tracers, elem_idx, gll_idx, gll_idx, lev_idx], Float]
       Stacked tracer-mass fields.
+  d_mass : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      Layer mass that ``tracer_mass`` is relative to; ``q = tracer_mass / d_mass``.
   d_mass_scale : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
-      Layer-thickness scaling applied to the first Laplacian pass.
+      Layer mass scale multiplying ``q`` in the operand.
   grid : SpectralElementGrid
       Horizontal spectral element grid.
   dims : frozendict[str, int]
@@ -256,21 +266,64 @@ def calc_hypervis_tend_tracer(tracer_mass, d_mass_scale, grid, dims, dt, physics
   -------
   tracer_mass_tend : Array[tuple[n_tracers, elem_idx, gll_idx, gll_idx, lev_idx], Float]
       Hyperviscosity tendency for each tracer-mass field.
+  d_mass_tend : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      The tendency of a tracer with ``q = 1``.
   """
   apply_tensor = "tensor_hypervis" in diffusion_config.keys()
 
-  # vmap the biharmonic over the leading tracer axis (d_mass_scale, grid and
-  # coefficients are shared) instead of a Python loop over tracers.
-  def per_tracer(tracer_mass_single):
-    harmonic = scalar_harmonic_3d(tracer_mass_single, grid, physics_config)
+  def biharmonic(operand):
+    harmonic = scalar_harmonic_3d(operand, grid, physics_config, apply_tensor=apply_tensor)
     harmonic = project_tracer_3d(harmonic, grid, dims)
-    biharmonic = scalar_harmonic_3d(harmonic,
-                                    grid,
-                                    physics_config,
-                                    apply_tensor=apply_tensor)
-    return -diffusion_config["nu_tracer"] * dt * biharmonic
+    return -diffusion_config["nu_tracer"] * dt * scalar_harmonic_3d(harmonic, grid, physics_config)
 
-  return _be.vmap(per_tracer)(tracer_mass)
+  # vmap over the leading tracer axis (d_mass_scale, grid and coefficients are shared)
+  tracer_tend = _be.vmap(lambda m: biharmonic(m / d_mass * d_mass_scale))(tracer_mass)
+  return tracer_tend, biharmonic(d_mass_scale)
+
+
+@jit
+def calc_sponge_tend_tracer(tracer_mass, d_mass, d_mass_scale, grid, dt, physics_config, diffusion_config):
+  """
+  Tracer counterpart of the sponge layer's layer-mass diffusion.
+
+  The sponge (:func:`~pyses.dynamical_cores.hyperviscosity.advance_sponge_layer`)
+  adds ``nu_top * nu_ramp * lap(d_mass)`` on its top levels. Applying the same
+  operator to ``q * d_mass_scale`` gives, for ``q = 1``, exactly that change
+  (unprojected), so a constant mixing ratio stays constant.
+
+  Parameters
+  ----------
+  tracer_mass : Array[tuple[n_tracers, elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      Stacked tracer-mass fields.
+  d_mass : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      Layer mass that ``tracer_mass`` is relative to.
+  d_mass_scale : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      Layer mass averaged over the sponge sub-steps.
+  grid : SpectralElementGrid
+      Horizontal spectral element grid.
+  dt : float
+      Timestep (seconds) used to scale the tendency.
+  physics_config : dict[str, Any]
+      Physical constants.
+  diffusion_config : dict[str, Any]
+      Must contain ``"nu_top"`` and ``"nu_ramp"``.
+
+  Returns
+  -------
+  tracer_mass_tend : Array[tuple[n_tracers, elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      Sponge tendency of each tracer mass (zero below the sponge).
+  d_mass_tend : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      The tendency of a tracer with ``q = 1``.
+  """
+  nu_ramp = diffusion_config["nu_top"] * diffusion_config["nu_ramp"]
+  n_sponge = int(np.prod(nu_ramp.shape))
+
+  def laplacian(operand):
+    top = dt * nu_ramp * scalar_harmonic_3d(operand[..., :n_sponge], grid, physics_config)
+    return jnp.concatenate((top, jnp.zeros_like(operand[..., n_sponge:])), axis=-1)
+
+  tracer_tend = _be.vmap(lambda m: laplacian(m / d_mass * d_mass_scale))(tracer_mass)
+  return tracer_tend, laplacian(d_mass_scale)
 
 
 @jit
@@ -334,7 +387,8 @@ def advance_tracers_rk2(tracer_mass_in,
                         timestep_config,
                         dims,
                         d_mass_hypervis_tend=None,
-                        d_mass_hypervis_avg=None):
+                        d_mass_hypervis_avg=None,
+                        d_mass_sponge_avg=None):
   """
   Advance a batch of tracer-mass fields by one tracer timestep using a 3-stage RK2 scheme.
 
@@ -367,6 +421,10 @@ def advance_tracers_rk2(tracer_mass_in,
   d_mass_hypervis_avg : Array or None, optional
       Average layer thickness from the hyperviscosity step, used to scale
       tracer hyperviscosity.
+  d_mass_sponge_avg : Array or None, optional
+      Layer mass averaged over the sponge sub-steps. When given, the tracers
+      get the sponge's Laplacian of ``q * d_mass_sponge_avg`` on the sponge
+      levels, so they follow the sponge's layer-mass change.
 
   Returns
   -------
@@ -415,19 +473,24 @@ def advance_tracers_rk2(tracer_mass_in,
   d_mass_limiter = limiter_d_mass(d_mass_init, d_mass_tend_dyn, d_mass_tend_dyn_cont, dt, 2)
 
   if d_mass_hypervis_tend is not None and "disable_diffusion" not in diffusion_config.keys():
-    nu_tracer = diffusion_config["nu_tracer"]
-    # Hyperviscosity changes the layer mass by -nu * biharmonic(d_mass), the
-    # same sign as the tracer-mass tendency below, so the limiter's layer mass
-    # must be reduced by the same amount for a uniform mixing ratio to stay
-    # within its bounds.
-    d_mass_limiter -= 3.0 * dt / 2.0 * nu_tracer * d_mass_hypervis_tend
-    hypervis_tend = calc_hypervis_tend_tracer(tracer_mass_out,
-                                              hypervis_d_mass_scale,
-                                              grid,
-                                              dims,
-                                              3.0 * dt / 2.0,
-                                              physics_config,
-                                              diffusion_config)
+    # Hyperviscosity changes the layer mass, so the limiter's layer mass must
+    # change with it for a uniform mixing ratio to stay within its bounds. The limiter's layer mass takes the q = 1 tendency of the same operator,
+    # unprojected: it equals the dynamics' projected d_mass hyperviscosity after
+    # projection, and matches the tracer update element by element.
+    hypervis_tend, d_mass_hypervis = calc_hypervis_tend_tracer(tracer_mass_out,
+                                                               intermediate_d_mass,
+                                                               hypervis_d_mass_scale,
+                                                               grid,
+                                                               dims,
+                                                               3.0 * dt / 2.0,
+                                                               physics_config,
+                                                               diffusion_config)
+    d_mass_limiter += d_mass_hypervis
+    if d_mass_sponge_avg is not None and "sponge_layer" in diffusion_config.keys():
+      sponge_tend, d_mass_sponge = calc_sponge_tend_tracer(tracer_mass_out, intermediate_d_mass, d_mass_sponge_avg,
+                                                           grid, 3.0 * dt / 2.0, physics_config, diffusion_config)
+      hypervis_tend = hypervis_tend + sponge_tend
+      d_mass_limiter += d_mass_sponge
   else:
     hypervis_tend = jnp.zeros_like(tracer_mass_in)
   tracer_mass_out = tracer_euler_step(tracer_mass_out,

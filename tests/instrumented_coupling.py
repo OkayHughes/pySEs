@@ -65,7 +65,8 @@ from pyses.dynamical_cores.model_state import (remap_dynamics,
                                                se_T_to_theta_d_d_mass,
                                                se_theta_d_d_mass_to_T,
                                                renormalize_dry_air_species,
-                                               wrap_tracer_consist_dynamics)
+                                               wrap_tracer_consist_dynamics,
+                                               project_dynamics)
 from pyses.dynamical_cores.time_step import time_step_options
 from pyses.dynamical_cores.physics_dynamics_coupling import coupling_types
 from pyses.dynamical_cores.tracer_advection.eulerian_spectral import advance_tracers
@@ -119,7 +120,7 @@ advance_coupling_step` exactly. Arguments otherwise mirror that function.
   """
   physics_dynamics_coupling = timestep_config["physics_dynamics_coupling"]
   advance_in_theta_d = (model in cam_se_models and model not in cam_se_stable_models
-                        and timestep_config.get("cam_se_dynamics_form", "theta_d") == "theta_d")
+                        and timestep_config.get("cam_se_dynamics_form", "T") == "theta_d")
   search_tau = (remap_search_tau if remap_search_tau is not None
                 else timestep_config.get("remap_search_tau"))
   do_remap = v_grid["hybrid_a_m"].shape[0] > 1
@@ -159,6 +160,10 @@ advance_coupling_step` exactly. Arguments otherwise mirror that function.
                                       model,
                                       remap_filter=enable_remap_filter,
                                       smooth_search_tau=search_tau)
+      if "mortar" in h_grid:
+        # the column remap is pointwise and nonlinear: on a non-conforming grid
+        # its output leaves the constrained space (d_mass, linear in ps, does not)
+        dynamics_state = project_dynamics(dynamics_state, h_grid, dims, model)
     tracer_consist_init = {"d_mass_init": 1.0 * dynamics_state["d_mass"]}
     # (1) physics forcing of dynamics variables (dribble).
     if dribble_dynamics and physics_forcing is not None and enable_physics_dynamics_forcing:
@@ -219,29 +224,36 @@ advance_coupling_step` exactly. Arguments otherwise mirror that function.
             bnp.zeros(dynamics_state["horizontal_wind"].shape))
 
       # (5) hyperviscosity (acts on the advanced state).
+      tracer_consist_visc = None
       if enable_hyperviscosity and "disable_diffusion" not in diffusion_config.keys():
         if timestep_config["hyperviscosity"]["step_type"] == time_step_options.Euler:
           dynamics_next, tracer_consist_visc = advance_hypervis_euler(
               dynamics_next, static_forcing, h_grid, v_grid, physics_config,
               diffusion_config, timestep_config, dims, model)
-          if tracer_consist_visc_total is None:
-            tracer_consist_visc_total = sum_consistency_struct(
-                tracer_consist_visc, tracer_consist_visc,
-                1.0 / timestep_config["dynamics_subcycle"], 0.0)
-          else:
-            tracer_consist_visc_total = sum_consistency_struct(
-                tracer_consist_visc_total, tracer_consist_visc,
-                1.0, 1.0 / timestep_config["dynamics_subcycle"])
 
-      # (4) sponge layer (acts on the advanced state).
+      # (4) sponge layer (acts on the advanced state); as in production, the
+      # tracers repeat its layer-mass diffusion through the hypervis struct.
       if enable_sponge_layer and "sponge_layer" in diffusion_config.keys():
-        dynamics_next = advance_sponge_euler(dynamics_next,
-                                             h_grid,
-                                             physics_config,
-                                             diffusion_config,
-                                             timestep_config,
-                                             dims,
-                                             model)
+        dynamics_next, d_mass_sponge_avg = advance_sponge_euler(dynamics_next,
+                                                                h_grid,
+                                                                physics_config,
+                                                                diffusion_config,
+                                                                timestep_config,
+                                                                dims,
+                                                                model,
+                                                                return_d_mass_avg=True)
+        if tracer_consist_visc is not None:
+          tracer_consist_visc = {**tracer_consist_visc, "d_mass_sponge_avg": d_mass_sponge_avg}
+
+      if tracer_consist_visc is not None:
+        if tracer_consist_visc_total is None:
+          tracer_consist_visc_total = sum_consistency_struct(
+              tracer_consist_visc, tracer_consist_visc,
+              1.0 / timestep_config["dynamics_subcycle"], 0.0)
+        else:
+          tracer_consist_visc_total = sum_consistency_struct(
+              tracer_consist_visc_total, tracer_consist_visc,
+              1.0, 1.0 / timestep_config["dynamics_subcycle"])
 
       # Dynamics tracer-consistency accumulation (independent of hypervis).
       if tracer_consist_dyn_total is None:

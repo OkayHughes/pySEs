@@ -9,6 +9,7 @@ from .thermodynamics import eval_mu, eval_balanced_geopotential, eval_midlevel_p
 from ..operators_3d import horizontal_gradient_3d, horizontal_vorticity_3d, horizontal_divergence_3d
 from ..model_state import wrap_dynamics, wrap_tracer_consist_dynamics
 from ..model_state import project_scalar_3d
+from ...operations_2d.local_assembly import project_scalar_mortar, project_scalar_weighted_mortar
 from functools import partial
 from ..model_info import hydrostatic_models, deep_atmosphere_models, vertically_buoyant_models
 _be = _get_backend()
@@ -131,7 +132,148 @@ def init_common_variables(dynamics,
     common_variables["nontrad_coriolis_param"] = static_forcing["nontrad_coriolis_param"]
   else:
     common_variables["nontrad_coriolis_param"] = jnp.zeros_like(static_forcing["coriolis_param"])
+  if "mortar" in h_grid:
+    common_variables = init_mortar_variables(common_variables, h_grid, physics_config, model)
   return common_variables
+
+
+def _project_levels(variable, h_grid):
+  """
+  Project a 3-D scalar onto the constrained space of a non-conforming grid, level by level.
+
+  Parameters
+  ----------
+  variable : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      Discontinuous scalar field.
+  h_grid : SpectralElementGrid
+      Non-conforming horizontal grid (``"mortar" in h_grid``).
+
+  Returns
+  -------
+  variable_cont : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      ``P_h`` applied at each level.
+  """
+  return _be.vmap(partial(project_scalar_mortar, grid=h_grid), in_axes=-1, out_axes=-1)(variable)
+
+
+def _project_vector_levels(vector, h_grid):
+  """``P_h`` on each physical component of a 3-D vector field, level by level."""
+  return jnp.stack([_project_levels(vector[..., comp], h_grid) for comp in range(vector.shape[-1])], axis=-1)
+
+
+def interface_mass(d_mass_i):
+  """
+  Interface masses of the vertical-kinetic and geopotential energies: ``d_mass_i``
+  with the two boundary interfaces halved.
+
+  Parameters
+  ----------
+  d_mass_i : Array[tuple[elem_idx, gll_idx, gll_idx, ilev_idx], Float]
+      Layer mass interpolated to interfaces (:func:`midlevel_to_interface`).
+
+  Returns
+  -------
+  d_mass_i_integral : Array[tuple[elem_idx, gll_idx, gll_idx, ilev_idx], Float]
+  """
+  return jnp.concatenate((d_mass_i[:, :, :, 0:1] / 2.0,
+                          d_mass_i[:, :, :, 1:-1],
+                          d_mass_i[:, :, :, -1:] / 2.0), axis=-1)
+
+
+def project_w_tendency(w_tend, d_mass, h_grid):
+  """
+  Project the vertical-velocity tendency with the interface-mass-weighted projection.
+
+  The vertical kinetic energy is ``d_mass_i_integral * w^2 / 2``; on a mortar
+  grid ``d_mass_i_integral * w`` is not in the constrained space, so the plain
+  projector would make the buoyancy exchange with the geopotential inexact.
+  The weighted projection (:func:`project_scalar_weighted_mortar`) keeps every
+  ``w`` pairing pointwise. Idempotent under the later ``P_h``.
+
+  Parameters
+  ----------
+  w_tend : Array[tuple[elem_idx, gll_idx, gll_idx, ilev_idx], Float]
+      Discontinuous tendency of ``w_i``.
+  d_mass : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
+      Layer mass, in the constrained space.
+  h_grid : SpectralElementGrid
+      Non-conforming horizontal grid.
+
+  Returns
+  -------
+  w_tend_cont : Array[tuple[elem_idx, gll_idx, gll_idx, ilev_idx], Float]
+  """
+  weight = interface_mass(midlevel_to_interface(d_mass))
+  op = partial(project_scalar_weighted_mortar, grid=h_grid)
+  return _be.vmap(op, in_axes=(-1, -1), out_axes=-1)(w_tend, weight)
+
+
+def init_mortar_variables(common_variables,
+                          h_grid,
+                          physics_config,
+                          model):
+  """
+  Add the projected products that make the HOMME energy budget exact on a mortar grid.
+
+  On a non-conforming grid a nodal product of constrained fields is not
+  constrained, and the energy identities of the conforming scheme then fail
+  at the hanging edges (``docs/mortar_amr_handoff.md`` section 2.6). With
+  ``P = P_h`` and ``m_i`` the interface mass (:func:`interface_mass`):
+
+  * ``mass_flux = P(d_mass u / r_hat)`` replaces ``d_mass u`` in the mass
+    divergence, the interface velocities, the tracer flux and the vorticity
+    term;
+  * ``ke_h = P(|u|^2 / 2)``, and ``ke_v = P(mid(w^2) / 2)`` (non-hydrostatic),
+    are differentiated in place of the raw kinetic energies;
+  * ``exner_proj = P(exner)``, ``theta_v_proj = P(theta_v)`` and
+    ``theta_v_exner_proj = P(theta_v exner)`` enter the symmetrised pressure
+    gradient and theta_v advection;
+  * ``mu_tilde = P(mu m_i) / m_i`` (non-hydrostatic) multiplies
+    ``grad(phi_i)``; in the hydrostatic model ``phi_i`` itself is projected.
+
+  Each identity then reduces to (GD_h) with a constrained function, or to a
+  pointwise cancellation. The vertical-velocity tendency is projected with
+  :func:`project_w_tendency`.
+
+  Parameters
+  ----------
+  common_variables : dict[str, Array]
+      From :func:`init_common_variables`.
+  h_grid : SpectralElementGrid
+      Non-conforming horizontal grid (``"mortar" in h_grid``).
+  physics_config : dict
+      Physics configuration dict.
+  model : model_info.models
+      Model identifier.
+
+  Returns
+  -------
+  common_variables : dict[str, Array]
+      Updated copy, with ``"mass_flux"`` marking the mortar path.
+  """
+  cv = dict(common_variables)
+  u = cv["horizontal_wind"]
+  d_mass = cv["d_mass"]
+  r_hat_m = cv["r_hat_m"]
+  flux = _project_vector_levels(d_mass[..., None] * u / r_hat_m[..., None], h_grid)
+  cv["mass_flux"] = flux
+  cv["div_d_mass"] = horizontal_divergence_3d(flux, h_grid, physics_config)
+  cv["v_over_r_hat_i"] = midlevel_to_interface_vel(flux / d_mass[..., None], d_mass, cv["d_mass_i"])
+  cv["ke_h"] = _project_levels((u[..., 0]**2 + u[..., 1]**2) / 2.0, h_grid)
+  exner = _project_levels(cv["exner"], h_grid)
+  theta_v = _project_levels(cv["theta_v"], h_grid)
+  cv["exner_proj"] = exner
+  cv["theta_v_exner_proj"] = _project_levels(cv["theta_v"] * cv["exner"], h_grid)
+  cv["grad_exner"] = horizontal_gradient_3d(exner, h_grid, physics_config) / r_hat_m[..., None]
+  cv["grad_theta_v"] = horizontal_gradient_3d(theta_v, h_grid, physics_config) / r_hat_m[..., None]
+  if model in hydrostatic_models:
+    cv["grad_phi_i"] = horizontal_gradient_3d(_project_levels(cv["phi_i"], h_grid), h_grid, physics_config)
+  else:
+    w_i = cv["w_i"]
+    cv["ke_v"] = _project_levels(interface_to_midlevel(w_i * w_i) / 2.0, h_grid)
+    m_i = interface_mass(cv["d_mass_i"])
+    cv["mu_tilde"] = _project_levels(cv["mu"] * m_i, h_grid) / m_i
+  return cv
 
 
 @jit
@@ -163,6 +305,10 @@ def eval_vorticity_term(common_variables,
   fcor = common_variables["coriolis_param"]
   vort = horizontal_vorticity_3d(u, h_grid, config)
   vort /= common_variables["r_hat_m"]
+  if "mass_flux" in common_variables:
+    # rotate the projected flux, so the term does no work against it
+    u = (common_variables["mass_flux"] * common_variables["r_hat_m"][..., None] /
+         common_variables["d_mass"][..., None])
   vort_term = jnp.stack((u[:, :, :, :, 1] * (fcor[:, :, :, np.newaxis] + vort),
                          -u[:, :, :, :, 0] * (fcor[:, :, :, np.newaxis] + vort)), axis=-1)
   return vort_term
@@ -193,8 +339,11 @@ def eval_grad_kinetic_energy_h_term(common_variables,
       Horizontal kinetic-energy gradient acceleration.
   """
   u = common_variables["horizontal_wind"]
-  grad_kinetic_energy = horizontal_gradient_3d((u[:, :, :, :, 0]**2 +
-                                                u[:, :, :, :, 1]**2) / 2.0, h_grid, config)
+  if "mass_flux" in common_variables:
+    kinetic_energy = common_variables["ke_h"]
+  else:
+    kinetic_energy = (u[:, :, :, :, 0]**2 + u[:, :, :, :, 1]**2) / 2.0
+  grad_kinetic_energy = horizontal_gradient_3d(kinetic_energy, h_grid, config)
   return -grad_kinetic_energy / common_variables["r_hat_m"][:, :, :, :, jnp.newaxis]
 
 
@@ -225,7 +374,10 @@ def eval_grad_kinetic_energy_v_term(common_variables,
       Vertical kinetic-energy gradient acceleration for the horizontal wind.
   """
   w_i = common_variables["w_i"]
-  w_sq_m = interface_to_midlevel(w_i * w_i) / 2.0
+  if "mass_flux" in common_variables:
+    w_sq_m = common_variables["ke_v"]
+  else:
+    w_sq_m = interface_to_midlevel(w_i * w_i) / 2.0
   w2_grad_sph = horizontal_gradient_3d(w_sq_m, h_grid, config) / common_variables["r_hat_m"][:, :, :, :, jnp.newaxis]
   return -w2_grad_sph
 
@@ -332,8 +484,14 @@ def eval_pgrad_pressure_term(common_variables,
   theta_v = common_variables["theta_v"]
   exner = common_variables["exner"]
   r_hat_m = common_variables["r_hat_m"]
+  if "mass_flux" in common_variables:
+    # projected exner, theta_v and their product (see init_mortar_variables)
+    exner = common_variables["exner_proj"]
+    theta_v_exner = common_variables["theta_v_exner_proj"]
+  else:
+    theta_v_exner = theta_v * exner
   grad_p_term_1 = config["cp"] * theta_v[:, :, :, :, np.newaxis] * common_variables["grad_exner"]
-  grad_theta_v_exner = horizontal_gradient_3d(theta_v * exner, h_grid, config) / r_hat_m[:, :, :, :, jnp.newaxis]
+  grad_theta_v_exner = horizontal_gradient_3d(theta_v_exner, h_grid, config) / r_hat_m[:, :, :, :, jnp.newaxis]
   grad_theta_v = common_variables["grad_theta_v"]
   grad_p_term_2 = config["cp"] * (grad_theta_v_exner - exner[:, :, :, :, np.newaxis] * grad_theta_v)
   return -(grad_p_term_1 + grad_p_term_2) / 2.0
@@ -359,7 +517,8 @@ def eval_pgrad_phi_term(common_variables):
   pgrad_phi : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx, 2], Float]
       Geopotential-gradient pressure-force acceleration for the horizontal wind.
   """
-  pgf_grad_phi_m = interface_to_midlevel_vec(common_variables["mu"][:, :, :, :, np.newaxis] *
+  mu = common_variables.get("mu_tilde", common_variables["mu"])
+  pgf_grad_phi_m = interface_to_midlevel_vec(mu[:, :, :, :, np.newaxis] *
                                              common_variables["grad_phi_i"])
   pgf_grad_phi_m /= common_variables["r_hat_m"][:, :, :, :, np.newaxis]
   return -pgf_grad_phi_m
@@ -546,6 +705,16 @@ def eval_theta_v_divergence_term(common_variables,
   u = common_variables["horizontal_wind"]
   div_d_mass = common_variables["div_d_mass"]
   d_mass = common_variables["d_mass"]
+  if "mass_flux" in common_variables:
+    # -(div(theta_v F) + (S / exner) div(F) + F . grad(theta_v)) / 2 with the
+    # projected exner, theta_v and S = P(theta_v exner): pairs exactly with the
+    # pressure gradient (see init_mortar_variables)
+    flux = common_variables["mass_flux"]
+    grad_theta_v = common_variables["grad_theta_v"] * r_hat_m[..., None]
+    div_flux_theta_v = horizontal_divergence_3d(flux * theta_v[..., None], h_grid, config)
+    advective = flux[..., 0] * grad_theta_v[..., 0] + flux[..., 1] * grad_theta_v[..., 1]
+    ratio = common_variables["theta_v_exner_proj"] / common_variables["exner_proj"]
+    return -(div_flux_theta_v + ratio * div_d_mass + advective) / 2.0
   v_theta_v = common_variables["horizontal_wind"] * common_variables["theta_v_d_mass"][:, :, :, :, np.newaxis]
   v_theta_v /= r_hat_m[:, :, :, :, jnp.newaxis]
   div_v_theta_v = horizontal_divergence_3d(v_theta_v, h_grid, config) / 2.0
@@ -597,6 +766,8 @@ def eval_tracer_velocity_term(common_variables):
   tracer_flux : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx, 2], Float]
       Mass-weighted horizontal tracer-consistency flux.
   """
+  if "mass_flux" in common_variables:
+    return common_variables["mass_flux"]
   return (common_variables["d_mass"][:, :, :, :, jnp.newaxis] *
           common_variables["horizontal_wind"] / common_variables["r_hat_m"][:, :, :, :, jnp.newaxis])
 
@@ -679,6 +850,8 @@ def eval_explicit_tendency(dynamics,
 
   theta_v_d_mass_tend = eval_theta_v_divergence_term(common_variables, h_grid, config)
   d_mass_tend = eval_d_mass_divergence_term(common_variables)
+  if "mortar" in h_grid and w_tend is not None:
+    w_tend = project_w_tendency(w_tend, common_variables["d_mass"], h_grid)
   dynamics = wrap_dynamics(u_tend,
                            theta_v_d_mass_tend,
                            d_mass_tend,

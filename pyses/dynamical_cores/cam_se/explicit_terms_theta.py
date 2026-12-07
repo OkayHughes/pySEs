@@ -43,6 +43,7 @@ from .thermodynamics import eval_cp_dry
 from .thermodynamics import eval_virtual_temperature
 from ..model_state import wrap_dynamics, wrap_tracer_consist_dynamics
 from ..model_info import thermodynamic_variable_names
+from ..homme.explicit_terms import _project_levels, _project_vector_levels
 from functools import partial
 _be = _get_backend()
 jnp = _be.np
@@ -181,6 +182,11 @@ def init_common_variables(dynamics,
   # divergence half of the skew-symmetric advection.
   dry_mass_flux = d_mass[:, :, :, :, np.newaxis] * wind
   moist_mass_flux = d_pressure[:, :, :, :, np.newaxis] * wind
+  if "mortar" in h_grid:
+    # projected fluxes (see init_mortar_variables); with them omega = omega_d
+    # stays pointwise in the dry limit, so the omega source term is still zero
+    dry_mass_flux = _project_vector_levels(dry_mass_flux, h_grid)
+    moist_mass_flux = _project_vector_levels(moist_mass_flux, h_grid)
   div_dry_mass_flux = horizontal_divergence_3d(dry_mass_flux, h_grid, physics_config)
   div_moist_mass_flux = horizontal_divergence_3d(moist_mass_flux, h_grid, physics_config)
 
@@ -193,8 +199,12 @@ def init_common_variables(dynamics,
   grad_p_moist = horizontal_gradient_3d(pressure_midlevel, h_grid, physics_config)
   cumsum_dry = -jnp.cumsum(div_dry_mass_flux, axis=3) + 0.5 * div_dry_mass_flux
   cumsum_moist = -jnp.cumsum(div_moist_mass_flux, axis=3) + 0.5 * div_moist_mass_flux
-  omega_d = cumsum_dry + physical_dot_product(wind, grad_p_dry)
-  omega = cumsum_moist + physical_dot_product(wind, grad_p_moist)
+  if "mortar" in h_grid:
+    omega_d = cumsum_dry + physical_dot_product(dry_mass_flux / d_mass[..., np.newaxis], grad_p_dry)
+    omega = cumsum_moist + physical_dot_product(moist_mass_flux / d_pressure[..., np.newaxis], grad_p_moist)
+  else:
+    omega_d = cumsum_dry + physical_dot_product(wind, grad_p_dry)
+    omega = cumsum_moist + physical_dot_product(wind, grad_p_moist)
 
   # geopotential: use the existing hydrostatic integrator (T_v, dp_moist, p_moist);
   # this is the standard primitive-equation form, sufficient for the adiabatic
@@ -206,7 +216,7 @@ def init_common_variables(dynamics,
                                    R_dry,
                                    phi_surf)
 
-  return {"horizontal_wind": wind,
+  common_variables = {"horizontal_wind": wind,
           "theta_d_d_mass": theta_d_d_mass,
           "theta_d": theta_d,
           "d_mass": d_mass,
@@ -230,6 +240,62 @@ def init_common_variables(dynamics,
           "phi": phi,
           "phi_surf": phi_surf,
           "coriolis_param": coriolis_param}
+  if "mortar" in h_grid:
+    common_variables = init_mortar_variables(common_variables, dry_mass_flux, h_grid, physics_config)
+  return common_variables
+
+
+def init_mortar_variables(common_variables, dry_mass_flux, h_grid, physics_config):
+  """
+  Add the projected products that make the dry energy budget exact on a mortar grid.
+
+  The theta_d form has the structure of the hydrostatic HOMME scheme, and the
+  projections are those of ``homme/explicit_terms.py:init_mortar_variables``
+  (``docs/mortar_amr_handoff.md`` section 2.6). With ``P = P_h``:
+
+  * ``mass_flux = F = P(mu u)`` is the flux in the continuity equation, the
+    theta_d advection, ``omega_d``, the vorticity term and the tracers
+    (``div_dry_mass_flux`` is already ``div F``);
+  * ``energy = P(|u|^2 / 2) + P(phi)`` is differentiated in the momentum
+    equation, so it pairs with ``-div F`` through (GD_h);
+  * ``exner_proj = P(Pi_d)``, ``S_v = P(theta_v Pi_d)``, ``S_d = P(theta_d Pi_d)``,
+    ``P(theta_v)`` and ``P(theta_d)`` enter the split pressure gradient and the
+    skew-symmetric advection, which then pair exactly since
+    ``dE/d(mu theta_d) = cp_d Pi_d`` meets the projected tendency as ``cp_d P(Pi_d)``.
+
+  The moist parts (the omega source term and the loading force) are not energy
+  conserving on a conforming grid either and are left as they are.
+
+  Parameters
+  ----------
+  common_variables : dict[str, Array]
+      From :func:`init_common_variables`.
+  dry_mass_flux : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx, 2], Float]
+      ``P(mu u)``.
+  h_grid : SpectralElementGrid
+      Non-conforming horizontal grid (``"mortar" in h_grid``).
+  physics_config : dict
+      Physics configuration dict.
+
+  Returns
+  -------
+  common_variables : dict[str, Array]
+      Updated copy, with ``"mass_flux"`` marking the mortar path.
+  """
+  cv = dict(common_variables)
+  u = cv["horizontal_wind"]
+  exner = cv["exner_dry"]
+  cv["mass_flux"] = dry_mass_flux
+  cv["energy"] = (_project_levels(physical_dot_product(u, u) / 2.0, h_grid) +
+                  _project_levels(cv["phi"], h_grid))
+  exner_proj = _project_levels(exner, h_grid)
+  cv["exner_proj"] = exner_proj
+  cv["theta_v_exner_proj"] = _project_levels(cv["theta_v"] * exner, h_grid)
+  cv["theta_d_exner_proj"] = _project_levels(cv["theta_d"] * exner, h_grid)
+  cv["grad_exner_dry"] = horizontal_gradient_3d(exner_proj, h_grid, physics_config)
+  cv["grad_theta_v_proj"] = horizontal_gradient_3d(_project_levels(cv["theta_v"], h_grid), h_grid, physics_config)
+  cv["grad_theta_d_proj"] = horizontal_gradient_3d(_project_levels(cv["theta_d"], h_grid), h_grid, physics_config)
+  return cv
 
 
 @jit
@@ -273,6 +339,15 @@ def eval_thermo_skew_advection_term(common_variables,
   theta_d_d_mass = common_variables["theta_d_d_mass"]
   d_mass = common_variables["d_mass"]
   X = common_variables["div_dry_mass_flux"]
+
+  if "mass_flux" in common_variables:
+    # -(div(theta_d F) + (S_d / P(Pi_d)) div F + F . grad P(theta_d)) / 2; pairs
+    # exactly with the projected split pressure gradient (init_mortar_variables)
+    flux = common_variables["mass_flux"]
+    div_flux = horizontal_divergence_3d(flux * theta_d[..., np.newaxis], h_grid, physics_config)
+    advective = physical_dot_product(flux, common_variables["grad_theta_d_proj"])
+    ratio = common_variables["theta_d_exner_proj"] / common_variables["exner_proj"]
+    return -0.5 * (div_flux + ratio * X + advective)
 
   # flux half: 1/2 div(mu*theta_d v)
   flux = theta_d_d_mass[:, :, :, :, np.newaxis] * u
@@ -378,6 +453,8 @@ def eval_energy_gradient_term(common_variables,
   energy_grad : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx, 2], Float]
       Wind tendency ``-grad(KE + phi)`` (m s^-2).
   """
+  if "mass_flux" in common_variables:
+    return -horizontal_gradient_3d(common_variables["energy"], h_grid, physics_config)
   u = common_variables["horizontal_wind"]
   phi = common_variables["phi"]
   kinetic_energy = physical_dot_product(u, u) / 2.0
@@ -413,6 +490,9 @@ def eval_vorticity_term(common_variables,
   u = common_variables["horizontal_wind"]
   coriolis_parameter = common_variables["coriolis_param"]
   vorticity = horizontal_vorticity_3d(u, h_grid, physics_config)
+  if "mass_flux" in common_variables:
+    # rotate the projected flux, so the term does no work against it
+    u = common_variables["mass_flux"] / common_variables["d_mass"][..., np.newaxis]
   return jnp.stack((u[:, :, :, :, 1] * (coriolis_parameter[:, :, :, np.newaxis] + vorticity),
                     -u[:, :, :, :, 0] * (coriolis_parameter[:, :, :, np.newaxis] + vorticity)), axis=-1)
 
@@ -494,9 +574,15 @@ def eval_pressure_gradient_force_term(common_variables,
                theta_v[:, :, :, :, np.newaxis] *
                grad_exner_dry)
   # split / product-rule half: cp_d (G[theta_v Pi_d] - Pi_d G[theta_v])
-  grad_theta_v_exner = horizontal_gradient_3d(theta_v * exner_dry,
-                                              h_grid, physics_config)
-  grad_theta_v = horizontal_gradient_3d(theta_v, h_grid, physics_config)
+  if "mass_flux" in common_variables:
+    # projected Pi_d, theta_v and their product (see init_mortar_variables)
+    exner_dry = common_variables["exner_proj"]
+    grad_theta_v_exner = horizontal_gradient_3d(common_variables["theta_v_exner_proj"], h_grid, physics_config)
+    grad_theta_v = common_variables["grad_theta_v_proj"]
+  else:
+    grad_theta_v_exner = horizontal_gradient_3d(theta_v * exner_dry,
+                                                h_grid, physics_config)
+    grad_theta_v = horizontal_gradient_3d(theta_v, h_grid, physics_config)
   product_half = (cp_dry[:, :, :, :, np.newaxis] *
                   (grad_theta_v_exner -
                    exner_dry[:, :, :, :, np.newaxis] * grad_theta_v))
@@ -529,6 +615,8 @@ def eval_tracer_consistency_term(common_variables):
   d_mass_u : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx, 2], Float]
       Horizontal mass flux ``mu * u`` (Pa m s^-1).
   """
+  if "mass_flux" in common_variables:
+    return common_variables["mass_flux"]
   return common_variables["d_mass"][:, :, :, :, jnp.newaxis] * common_variables["horizontal_wind"]
 
 
