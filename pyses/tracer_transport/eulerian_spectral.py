@@ -212,12 +212,23 @@ def tracer_euler_step(tracer_mass_stacked,
     # bound-preserving assembly in place of P_h; the bounds are the ones the
     # limited values satisfy (the limiter relaxes a bound to an out-of-bound element mean)
     q_star = tracer_out / d_mass_for_limiter
-    lo = jnp.minimum(tracer_min, jnp.min(q_star, axis=(1, 2)))
-    hi = jnp.maximum(tracer_max, jnp.max(q_star, axis=(1, 2)))
+    if limiter_tau is None:
+      lo = jnp.minimum(tracer_min, jnp.min(q_star, axis=(1, 2)))
+      hi = jnp.maximum(tracer_max, jnp.max(q_star, axis=(1, 2)))
+    else:
+      # a clipped node sits exactly on its bound, so these tie by construction:
+      # exact values, soft tie split for the derivative
+      from ..smoothing import soft_reduce_max, soft_reduce_min
+      n_elem, n_i, n_j, n_lev = q_star.shape
+      nodes = q_star.reshape((n_elem, n_i * n_j, n_lev))
+      lo = soft_reduce_min(jnp.concatenate([tracer_min[:, None, :], nodes], axis=1), 1, limiter_tau)
+      hi = soft_reduce_max(jnp.concatenate([tracer_max[:, None, :], nodes], axis=1), 1, limiter_tau)
     if not report:
-      return assemble_tracer_fct(q_star, d_mass_for_limiter, lo, hi, d_mass_new, grid, dims)
+      return assemble_tracer_fct(q_star, d_mass_for_limiter, lo, hi, d_mass_new, grid, dims,
+                                 smooth_tau=limiter_tau)
     mass, alpha_flux, abs_flux, violation = assemble_tracer_fct(q_star, d_mass_for_limiter, lo, hi, d_mass_new,
-                                                                grid, dims, diagnostics="sums")
+                                                                grid, dims, diagnostics="sums",
+                                                                smooth_tau=limiter_tau)
     tol = 1e-13
     relaxations = jnp.sum(lo < tracer_min - tol) + jnp.sum(hi > tracer_max + tol)
     return mass, relaxations, alpha_flux, abs_flux, violation

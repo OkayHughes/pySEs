@@ -192,3 +192,38 @@ search rather than a strict Wolfe search, and choose `τ` well above roundoff
 `limiter_tau` is stored as `timestep_config["tracer_advection"]["ad_smoothing"]`
 and reaches the limiter and the bound reductions as a static argument; with
 it absent every code path and compiled program is the original one.
+
+## 8. Non-conforming (mortar) grids
+
+On a grid with `"mortar" in grid` the tracer stage ends with the bound-preserving assembly
+(`assemble_tracer_fct`, `pyses/tracer_transport/mortar_fct.py`), not `P_h`. It adds exact switches
+of its own, all on their thresholds by construction or on plateaus. With `limiter_tau` set, each one
+gets the same treatment as above. The value is the exact assembly's, **bitwise**: the result is
+written `stop_gradient(E) + (S − stop_gradient(S))`, whose second term is exactly zero.
+
+| Switch | Exact | Surrogate derivative |
+| --- | --- | --- |
+| bound relaxation (`tracer_euler_step`) | `lo = min(qmin, min q*)`: a clipped node *is* its bound | soft tie split over `{qmin} ∪ {q* nodes}` |
+| bound scatters `b_min`, `b_max` | scatter-min/max of element bounds; neighbours share bounds | softmax over each target's contributions, weights constant (`_soft_scatter_max`) |
+| sign of a pair flux | `max(F, 0)`, `min(F, 0)` | `F± = sp_τF(±F)`, `F = F₊ − F₋` exactly |
+| `P± = Σ ±F±` | zero (or roundoff) on plateaus | floored at `τ_F ln 2` per pair by the softplus |
+| `R± = clip(Q± / P±, 0, 1)` | two kinks | `sp_τ(x) − sp_τ(x − 1)`, slope in [0, 1) |
+| `α = min(R₊ᵢ, R₋ⱼ)` or `min(R₋ᵢ, R₊ⱼ)` by sign of F | a choice and a min | `α₊ F₊ − α₋ F₋`, each `α` a soft min (constant weights) |
+
+`τ_F = τ · mean(lumped mass)`, held constant. The pair `(j, l)` and `(l, j)` map `F₊` to `F₋`, and
+the soft minimum is symmetric, so the correction still sums to zero over each pair: the tangent
+conserves mass. The rule of section 5 holds throughout: no `mask(x) · x`, monotone primitives with
+slope in [0, 1], averaging weights held constant.
+
+The surrogate of `minmax_scalar` (the DSS step of the bounds) also changes on mortar grids: the
+reduction pairs nodes across a hanging edge that hold *different* extrema, so each contribution is
+measured against the receiving node's extremum. The conforming form could sum only underflowed
+weights there (0 / 0).
+
+Measured on the refined `ne = 3` sphere (torch, `tests/fast_tests/ad_tests/test_mortar_fct_surrogate.py`):
+
+| | exact | surrogate |
+| --- | --- | --- |
+| max `‖J v‖_w / ‖v‖_w`, active / plateau | 0.932 / 0.934 | 0.931 / 0.930 |
+| tangent mass error | 2e−17 | 3e−17 |
+| J·v moved by a 1-ulp change, plateau | 6.3e−7 | 5.1e−11 |

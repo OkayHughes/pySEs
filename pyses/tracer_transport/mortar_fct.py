@@ -20,6 +20,8 @@ everything off the interface is the ordinary lumped DSS.
 from functools import partial
 import numpy as np
 from .._config import get_backend as _get_backend
+from ..operations_2d.limiters import _softplus
+from ..smoothing import soft_reduce_min
 
 _be = _get_backend()
 jnp = _be.np
@@ -35,7 +37,58 @@ def _safe_div(num, den):
   return jnp.where(ok, num / jnp.where(ok, den, 1.0), 0.0)
 
 
-def _assemble_level(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, num_iter, diagnostics=False):
+def _straight_through_exact(exact, surrogate):
+  """
+  Value of ``exact``, bitwise; derivative of ``surrogate``.
+
+  ``stop_gradient(exact) + (surrogate - stop_gradient(surrogate))``: the second term is exactly zero
+  in value, unlike ``smoothing.straight_through``, whose value is ``exact`` up to one rounding.
+  """
+  return _be.stop_gradient(exact) + (surrogate - _be.stop_gradient(surrogate))
+
+
+def _soft_scatter_max(exact, contributions, tau):
+  """
+  Surrogate for a scatter-max whose exact result is ``exact``: a softmax-weighted mean of the
+  contributions each target receives, ``exact + sum(w (x - exact)) / sum(w)`` with
+  ``w = exp((x - exact) / tau)`` held constant, so the derivative is a convex combination
+  (``soft_reduce_max`` for a scatter). One contribution attains the maximum, so ``sum(w) >= 1``.
+
+  Parameters
+  ----------
+  exact : Array[tuple[n_gamma], Float]
+      The exact scatter-max (a constant here).
+  contributions : list of (tuple, Array, Array or None)
+      ``(target index, values, mask)``; masked-out values do not contribute.
+  tau : float
+      Tie width, in the units of the values.
+
+  Returns
+  -------
+  surrogate : Array[tuple[n_gamma], Float]
+  """
+  ref = _be.stop_gradient(exact)
+  num = jnp.zeros_like(exact)
+  den = jnp.zeros_like(exact)
+  for idx, vals, mask in contributions:
+    delta = vals - _be.index_get(ref, idx)
+    weight = jnp.exp(delta / tau)
+    if mask is not None:
+      delta = jnp.where(mask, delta, 0.0)
+      weight = jnp.where(mask, weight, 0.0)
+    weight = _be.stop_gradient(weight)
+    num = _be.index_add(num, idx, weight * delta)
+    den = _be.index_add(den, idx, weight)
+  return ref + num / den
+
+
+def _soft_clip_unit(x, tau):
+  """clip(x, 0, 1) as ``sp(x) - sp(x - 1)``: monotone, slope ``sigma(x/tau) - sigma((x-1)/tau)`` in [0, 1)."""
+  return _softplus(x, tau) - _softplus(x - 1.0, tau)
+
+
+def _assemble_level(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, num_iter, diagnostics=False,
+                    smooth_tau=None):
   """
   One level of :func:`assemble_tracer_fct`.
 
@@ -55,6 +108,8 @@ def _assemble_level(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, num_iter,
       Defect-correction steps for the high-order target.
   diagnostics : bool
       Also return the flux-weighted sum of ``alpha`` and the sum of ``|F|``.
+  smooth_tau : float or None
+      Straight-through width for the limiter's switches (see :func:`assemble_tracer_fct`).
 
   Returns
   -------
@@ -108,8 +163,11 @@ def _assemble_level(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, num_iter,
   lumped_nodal = restrict_nodal_gamma(omega)
   rhs_nodal = restrict_nodal_gamma(omega * q_star)
   x = _safe_div(rhs_nodal, lumped_nodal)
-  for _ in range(num_iter):
-    x = x + _safe_div(rhs_nodal - restrict_nodal_gamma(omega * prolong_nodal_gamma(x)), lumped_nodal)
+  def iteration(x, _):
+    return x + _safe_div(rhs_nodal - restrict_nodal_gamma(omega * prolong_nodal_gamma(x)), lumped_nodal), None
+
+  # scanned, not unrolled: the unrolled loop is inlined in every tracer stage and its derivatives
+  x, _ = _be.scan(iteration, x, jnp.arange(num_iter))
   x_edge = _be.index_get(x, (edge_gamma,))
   bern_edge = jnp.einsum("jl,kl->kj", mortar["ta_bern_from_nodal"], x_edge)
   # interior slots belong to one edge each; endpoints are unchanged by R^-1
@@ -149,6 +207,12 @@ def _assemble_level(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, num_iter,
                     jnp.minimum(rm[:, :, None], rp[:, None, :]))
   correction = _be.index_add(zeros_gamma, (edge_gamma,), jnp.sum(alpha * flux, axis=-1))
   b_gamma = b_low_gamma + _safe_div(correction, lumped_gamma)
+  if smooth_tau is not None:
+    b_gamma = _straight_through_exact(b_gamma, _zalesak_surrogate(
+        flux, lumped_gamma, b_low_gamma, b_min, b_max, zeros_gamma, edge_gamma,
+        [((copy_dof,), _be.index_get(lo_e, (copy_idx[0],)), None), ((gamma_of,), lo_dep, in_stencil)],
+        [((copy_dof,), _be.index_get(hi_e, (copy_idx[0],)), None), ((gamma_of,), hi_dep, in_stencil)],
+        smooth_tau))
 
   # ---- local values: lumped off the interface, b on interface copies, convex
   # combinations on every dependent node
@@ -162,6 +226,69 @@ def _assemble_level(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, num_iter,
     violation = _stencil_bound_violation(q_new, lo_e, hi_e, b_min, b_max, copy_mask, grid)
     return q_new * d_mass_new, jnp.sum(alpha * abs_flux), jnp.sum(abs_flux), violation
   return q_new * d_mass_new
+
+
+def _zalesak_surrogate(flux, lumped_gamma, b_low_gamma, b_min, b_max, zeros_gamma, edge_gamma,
+                       lo_contributions, hi_contributions, tau):
+  """
+  Smooth surrogate of the interface unknowns ``b`` after the Zalesak limiter; only its derivative is used.
+
+  Each exact switch is replaced by a monotone primitive with slope in [0, 1], and every averaging
+  weight is held constant, so the tangent is non-expansive wherever the exact one is
+  (``docs/limiter_surrogate.md`` section 5):
+
+  * bounds ``b_min``, ``b_max`` (tied by construction across elements): convex softmax tie split;
+  * pair fluxes: ``F = F+ - F-`` with ``F+- = sp(+-F)`` replaces the sign switch, exactly
+    (``sp(x) - sp(-x) = x``); the antisymmetry ``F_lj = -F_jl`` maps ``F+`` to ``F-``, so the
+    correction still sums to zero over each pair and the tangent conserves mass;
+  * ``P+- = sum(+-F+-)`` with the softplus parts: floored at ``tau_F ln 2`` per pair, so
+    ``Q / P`` stays finite where the exact ``P`` is roundoff;
+  * ``R = clip(Q / P, 0, 1)``: ``sp(x) - sp(x - 1)``;
+  * ``alpha = min(R+_j, R-_l)`` for ``F > 0`` and ``min(R-_j, R+_l)`` for ``F < 0``: each channel
+    takes its own soft minimum (convex weights) and multiplies its own flux part.
+
+  Widths: ``tau`` for mixing ratios and for ``R``; ``tau_F = tau * mean(lumped mass)`` for fluxes,
+  held constant.
+
+  Parameters
+  ----------
+  flux : Array[tuple[n_edge, npt, npt], Float]
+      Antisymmetric pair fluxes ``m_jl (b_H,j - b_H,l)``.
+  lumped_gamma, b_low_gamma, b_min, b_max : Array[tuple[n_gamma], Float]
+      Lumped mass, low-order values, and exact bounds of the interface unknowns.
+  zeros_gamma : Array[tuple[n_gamma], Float]
+  edge_gamma : Array[tuple[n_edge, npt], Int]
+  lo_contributions, hi_contributions : list
+      The scatters that built ``b_min``, ``b_max`` (see :func:`_soft_scatter_max`).
+  tau : float
+
+  Returns
+  -------
+  b_surrogate : Array[tuple[n_gamma], Float]
+  """
+  neg = [(idx, -vals, mask) for idx, vals, mask in lo_contributions]
+  b_min_s = -_soft_scatter_max(-b_min, neg, tau)
+  b_max_s = _soft_scatter_max(b_max, hi_contributions, tau)
+  tau_f = tau * _be.stop_gradient(jnp.mean(lumped_gamma))
+  f_plus = _softplus(flux, tau_f)
+  f_minus = _softplus(-flux, tau_f)
+  p_plus = _be.index_add(zeros_gamma, (edge_gamma,), jnp.sum(f_plus, axis=-1))
+  p_minus = -_be.index_add(zeros_gamma, (edge_gamma,), jnp.sum(f_minus, axis=-1))
+  q_plus = lumped_gamma * (b_max_s - b_low_gamma)
+  q_minus = lumped_gamma * (b_min_s - b_low_gamma)
+  # the softplus floor makes P+- nonzero on every unknown with a pair; the guard is static in practice
+  r_plus = jnp.where(p_plus > 0.0, _soft_clip_unit(q_plus / jnp.where(p_plus > 0.0, p_plus, 1.0), tau), 1.0)
+  r_minus = jnp.where(p_minus < 0.0, _soft_clip_unit(q_minus / jnp.where(p_minus < 0.0, p_minus, -1.0), tau), 1.0)
+  rp = _be.index_get(r_plus, (edge_gamma,))
+  rm = _be.index_get(r_minus, (edge_gamma,))
+  shape = flux.shape
+
+  def soft_min_pair(a, b):
+    return soft_reduce_min(jnp.stack([jnp.broadcast_to(a, shape), jnp.broadcast_to(b, shape)], axis=-1), -1, tau)
+  alpha_plus = soft_min_pair(rp[:, :, None], rm[:, None, :])
+  alpha_minus = soft_min_pair(rm[:, :, None], rp[:, None, :])
+  correction = _be.index_add(zeros_gamma, (edge_gamma,), jnp.sum(alpha_plus * f_plus - alpha_minus * f_minus, axis=-1))
+  return b_low_gamma + _safe_div(correction, lumped_gamma)
 
 
 def _stencil_bound_violation(q_new, lo_e, hi_e, b_min, b_max, copy_mask, grid):
@@ -199,7 +326,7 @@ def _stencil_bound_violation(q_new, lo_e, hi_e, b_min, b_max, copy_mask, grid):
 
 
 def assemble_tracer_fct(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, dims, num_iter=8,
-                        diagnostics=False):
+                        diagnostics=False, smooth_tau=None):
   """
   Assemble a limited, element-local mixing ratio into the constrained space.
 
@@ -232,6 +359,11 @@ def assemble_tracer_fct(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, dims,
       the largest amount by which any node leaves the bounds its value is
       guaranteed to satisfy (those of the unknowns it combines).
 
+  smooth_tau : float or None, default=None
+      Straight-through width (mixing-ratio units, static) for the limiter's switches: the
+      value is the exact assembly's, bitwise; the derivative is that of
+      :func:`_zalesak_surrogate`. ``None``: the exact derivative.
+
   Returns
   -------
   tracer_mass : Array[tuple[elem_idx, gll_idx, gll_idx, lev_idx], Float]
@@ -240,7 +372,8 @@ def assemble_tracer_fct(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, dims,
   alpha_mean : Array[tuple[], Float]
       Only when ``diagnostics`` is true.
   """
-  level = partial(_assemble_level, grid=grid, num_iter=num_iter, diagnostics=diagnostics)
+  level = partial(_assemble_level, grid=grid, num_iter=num_iter, diagnostics=diagnostics,
+                  smooth_tau=smooth_tau)
   out = _be.vmap(level, in_axes=(-1, -1, -1, -1, -1), out_axes=-1)(q_star, d_mass_star, lo_e, hi_e, d_mass_new)
   if not diagnostics:
     return out
@@ -252,7 +385,8 @@ def assemble_tracer_fct(q_star, d_mass_star, lo_e, hi_e, d_mass_new, grid, dims,
 
 
 # eager on torch: Inductor's CPU backend miscompiles these scatters (see _config.py)
-assemble_tracer_fct = _be.jit_eager_on_torch(assemble_tracer_fct, static_argnames=["dims", "num_iter", "diagnostics"])
+assemble_tracer_fct = _be.jit_eager_on_torch(assemble_tracer_fct,
+                                             static_argnames=["dims", "num_iter", "diagnostics", "smooth_tau"])
 
 
 # ---- runtime diagnostics (off unless a driver installs a sink before compiling)

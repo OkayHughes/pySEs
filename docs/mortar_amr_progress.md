@@ -375,39 +375,96 @@ The conforming branch is unchanged. Regression test: `test_soft_bounds_on_hangin
 checks the values against the exact bounds and checks that the derivative is finite and convex,
 for spreads of 1 and 1e6 `τ`.
 
+### First Gate 6 run (superseded)
+
+The first run met Gate 6 on torch only. On JAX GPU the CAM-SE step missed 1e-10 at 1.16e-6, and
+the HOMME and trajectory programs did not finish compiling inside 55 min. On JAX CPU all three
+step tests aborted in the LLVM JIT (`allocateMappedMemory failed: Cannot allocate memory`). The
+two fixes below address these.
+
+### Fix 1: the compiled step was too large
+
+Sampled once a second, the aborting process held 60,059 memory mappings against
+`vm.max_map_count = 65,530`, with RSS 28 GB of 235 GB. XLA's CPU JIT maps sections per compiled
+kernel, so the limit is reached by program size. (Sampling every 20 s missed the spike at the end.)
+`--xla_cpu_parallel_codegen_split_count=1` did not help.
+
+Op counts of the lowered StableHLO with every call site inlined (`func.call` bodies counted once
+per call):
+
+| Program | conforming `ne = 3` | refined, before | refined, after |
+|---|---|---|---|
+| HOMME NH step, primal | 89k | 934k | 72k |
+| HOMME NH step, JVP | — | — | 95k |
+| CAM-SE step, primal | 154k | 687k | 57k |
+| CAM-SE step, JVP | 228k | — | 77k |
+| CAM-SE 2-step `grad` | 550k | — | 236k |
+
+Why the refined program was so large:
+
+1. **The tracer sub-cycle was a Python loop** (`for q_split in range(tracer_subcycle)` in
+   `_advance_coupling_step`). The refined grid's smaller elements raise `tracer_subcycle` from 6 to
+   13, so the remap, the dynamics and the tracer stages were inlined 13 times.
+2. Inside each sub-cycle the 5 RK stages are unrolled, so per-stage work was inlined 65 times:
+   `init_common_variables` (2,260 ops on mortar grids), `enforce_conservation` with its `P_ω`
+   solves (1,513), `eval_explicit_tendency` (1,422).
+3. The mortar projection is about 4× the conforming DSS (275 ops against 67) and is called more
+   often (412 call sites in the HOMME NH step against 164).
+
+The fix: on mortar grids the tracer sub-cycle is a `scan` (`_one_tracer_subcycle` holds the body;
+the conforming path calls the same function in the original Python loop, so its program is
+unchanged). The incoming tracer state is re-wrapped with `wrap_tracers` first, because a sub-cycle
+adds the mixing-ratio convention key and a scan carry must keep its structure. The FCT
+defect-correction loop is also a `scan` now; that alone did not fix the abort.
+
+### Fix 2: a straight-through surrogate for the FCT's switches
+
+The mortar tracer assembly has exact switches the element limiter's surrogate does not cover: the
+bound relaxation `min(qmin, min q*)` (a clipped node is its bound), the scatter-min/max of
+`b_min`/`b_max` (shared by neighbours), the sign of each pair flux, `R = clip(Q/P, 0, 1)` and the
+choice `α = min(R₊, R₋)`. JAX compiles the JVP and the VJP as separate programs, and on GPU the
+scatter-adds are not bitwise reproducible, so the two passes linearize at primals that differ by
+roundoff and these switches flip between them (risk R9).
+
+With `limiter_tau` set, each switch now has a surrogate derivative built by the rules of
+`docs/limiter_surrogate.md` section 5 (section 8 there has the table): softplus for the flux sign
+(`F = F₊ − F₋` exactly), `sp(x) − sp(x − 1)` for the clip, soft minima and soft scatter-extrema
+with constant weights. Every piece is monotone with slope in [0, 1], so the tangent is not more
+expansive than the exact one. The value is the exact assembly's bitwise
+(`stop_gradient(E) + (S − stop_gradient(S))`).
+
+Kernel tests (`tests/fast_tests/ad_tests/test_mortar_fct_surrogate.py`, refined `ne = 3`, torch):
+
+| Measure | Tolerance | exact | surrogate |
+|---|---|---|---|
+| value, flag on against flag off | bitwise | — | equal |
+| forward/reverse identity | 1e-12 | 3.7e-16 | 2.1e-16 |
+| tangent mass error | 1e-14 | 2.4e-17 | 2.8e-17 |
+| max `‖J v‖_w / ‖v‖_w`, active / plateau | ≤ 1 and ≤ 1.01 × exact | 0.932 / 0.934 | 0.931 / 0.930 |
+| J·v moved by a 1-ulp change, plateau | 1e-9 | 6.3e-7 | 5.1e-11 |
+
 ### Gate 6 results
 
-The relative residual is `|<w, Jv> − <Jᵀw, v>| / max(|·|, 1)`.
+Relative residual `|<w, Jv> − <Jᵀw, v>| / max(|·|, 1)`; for the trajectory,
+`|<grad, v> − jvp| / |jvp|`.
 
-| Test | Tolerance | torch, eager (CPU) | JAX, GPU (A100) | JAX, CPU |
+| Test | Tolerance | torch, eager (CPU) | JAX, CPU | JAX, GPU (A100) |
 |---|---|---|---|---|
-| soft bounds on hanging edges (kernel) | 1e-12 | 0 | 0 | 1.6e-16 |
-| CAM-SE step, limiter surrogate | 1e-10 | 8.4e-16 | **1.16e-6: FAIL** | aborts in XLA |
-| HOMME NH step | 1e-4 | 0 | did not finish in 55 min | aborts in XLA |
-| CAM-SE 2-step trajectory, `grad` vs `jvp` | 1e-8 | 1.9e-14 | did not finish in 55 min | aborts in XLA |
+| CAM-SE step, limiter surrogate | 1e-10 | 8.4e-16 | 6.3e-13 | 3.6e-13 |
+| HOMME NH step | 1e-4 | 0 | 3.0e-15 | 1.2e-12 |
+| CAM-SE 2-step trajectory | 1e-8 | 2.3e-14 | 3.9e-11 | 5.6e-11 |
+| soft bounds on hanging edges (kernel) | 1e-12 | 0 | 1.6e-16 | 0 |
+| FCT surrogate kernel tests (5) | see above | pass | pass | — |
 | mortar tables receive no gradient | — | pass | n/a | n/a |
 
-**Gate 6 is met on torch. It is not met on JAX.**
+**Gate 6 is met on torch, JAX CPU and JAX GPU.** On JAX CPU the step tests now compile and run in
+3 to 6 minutes (the CAM-SE step peaks at 11 GB). The conforming `test_step_gradients.py` step tests
+still pass on JAX CPU.
 
-**JAX GPU, CAM-SE step.** The mismatch is 1.16e-6, at the level the conforming suite records as
-branch noise from an exact limiter (5e-6). My unconfirmed reading is risk R9 of the handoff:
-
-- JAX compiles the JVP and the VJP as separate programs, so they linearize at primals that differ
-  by roundoff;
-- the mortar tracer assembly (`assemble_tracer_fct`) has exact min/max and Zalesak switches with
-  no straight-through surrogate, so those switches can flip between the two programs;
-- torch eager shares one primal between both modes, so it cannot see this.
-
-Closing the gap would need a surrogate for the FCT's switches, as `limiter_tau` provides for the
-element limiter. That is a design decision, not a tolerance change, so I stopped here.
-
-**JAX CPU.** All three step tests abort while compiling the JVP program, with
-`allocateMappedMemory failed: Cannot allocate memory`. Sampled once a second, the process's
-mapping count reached 60,059 against `vm.max_map_count = 65,530`, while RSS was only 28 GB. XLA's
-CPU JIT allocates mapped sections per kernel, and the mortar AD programs exceed the per-process
-mapping limit. This is a node setting, and XLA flags did not help:
-`--xla_cpu_parallel_codegen_split_count=1` fails the same way. It is the same failure family as
-the pre-existing aborts under Backends.
+Regression after both fixes: `run_test_matrix.py numpy --exclude-slow` gives 381 passed, 96 skipped
+(the new test files add the extra passes and skips). The mortar forward-model tests
+(`test_mortar_tracers_3d.py`, `test_mortar_energy_3d.py`) pass on JAX (6 + 6), and with
+`test_mortar_tracer_assembly.py` on torch eager (22).
 
 ### Mortar tables and gradients
 
@@ -799,3 +856,8 @@ regression. Every mortar test passes on JAX.
     Inductor CPU miscompiles. On NumPy and JAX it is jitted as before.
 20. **`minmax_scalar`'s surrogate weights are per pair on mortar grids** (Phase 6). The
     conforming form assumes coincident copies, and it gave 0 / 0 across hanging edges.
+21. **The tracer sub-cycle is a `scan` on mortar grids** (Phase 6), so the step compiles. The
+    conforming path keeps its Python loop and its program. The tracer state is re-wrapped before the
+    scan so that its structure is fixed.
+22. **`limiter_tau` also covers the mortar FCT's switches** (Phase 6). The value stays bitwise exact;
+    the surrogate follows the element limiter's rules (`docs/limiter_surrogate.md` section 8).
