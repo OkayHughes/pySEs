@@ -18,7 +18,7 @@ from .homme.thermodynamics import eval_balanced_geopotential
 from .mass_coordinate import d_mass_to_surface_mass, surface_mass_to_midlevel_mass
 from .physics_dynamics_coupling import coupling_types
 from .tracer_advection.eulerian_spectral import advance_tracers, constrain_tracers_mortar
-from .model_state import project_dynamics, wrap_tracers
+from .model_state import project_dynamics
 from ..operations_2d.local_assembly import project_scalar
 from ..operations_2d.operators import horizontal_gradient
 from .model_info import cam_se_models, cam_se_stable_models
@@ -101,7 +101,7 @@ def _advance_coupling_step(state_in,
                                       model)
 
   def _one_tracer_subcycle(dynamics_state, tracer_state):
-    # one remap + dynamics sub-cycle + tracer step; shared by the unrolled and the scanned loop
+    # one remap + dynamics sub-cycle + tracer step
     if do_remap:
       dynamics_state = remap_dynamics(dynamics_state,
                                       state_in["static_forcing"],
@@ -261,21 +261,28 @@ def _advance_coupling_step(state_in,
     tracer_state = renormalize_dry_air_species(tracer_state, model)
     return dynamics_state, tracer_state
 
-  if "mortar" in h_grid:
-    # scanned: unrolled, every sub-cycle inlines the whole step (13 times on the refined ne = 3
-    # test grid), which made the step and its derivatives too large for XLA to compile. A scan
-    # carry must keep its structure: re-wrapping the tracers (values unchanged) adds the
-    # mixing-ratio convention key that every sub-cycle's output carries.
-    tracer_state = wrap_tracers(tracer_state["moisture_species"], tracer_state["tracers"], model,
-                                dry_air_species=tracer_state.get("dry_air_species"))
+  # Scanned, so the body compiles once: unrolled, every sub-cycle inlined the whole step (13 times
+  # on the refined ne = 3 test grid), which made the step and its derivatives too large for XLA's
+  # CPU JIT. A scan carry must keep its structure, but a sub-cycle can add or drop the scalar
+  # mixing-ratio convention flag ("moist_mixing_ratio" / "dry_mixing_ratio"; nothing reads it, and
+  # the model only ever sets it to 1.0). The carry holds the species groups only; the flag keys
+  # the sub-cycle returns are recorded while tracing (they are static) and re-attached afterwards.
+  def _split_flags(tracers):
+    groups = {key: val for key, val in tracers.items() if isinstance(val, dict)}
+    return groups, [key for key in tracers if key not in groups]
 
-    def _tracer_step(carry, _):
-      return _one_tracer_subcycle(*carry), None
-    (dynamics_state, tracer_state), _ = _be.scan(_tracer_step, (dynamics_state, tracer_state),
-                                                 jnp.arange(timestep_config["tracer_subcycle"]))
-  else:
-    for q_split in range(timestep_config["tracer_subcycle"]):
-      dynamics_state, tracer_state = _one_tracer_subcycle(dynamics_state, tracer_state)
+  tracer_groups, flag_keys_in = _split_flags(tracer_state)
+  flags_in = {key: tracer_state[key] for key in flag_keys_in}
+  flag_keys_out = list(flag_keys_in)
+
+  def _tracer_step(carry, _):
+    dynamics_state, tracer_groups = carry
+    dynamics_state, tracer_state = _one_tracer_subcycle(dynamics_state, {**tracer_groups, **flags_in})
+    tracer_groups, flag_keys_out[:] = _split_flags(tracer_state)
+    return (dynamics_state, tracer_groups), None
+  (dynamics_state, tracer_groups), _ = _be.scan(_tracer_step, (dynamics_state, tracer_groups),
+                                                jnp.arange(timestep_config["tracer_subcycle"]))
+  tracer_state = {**tracer_groups, **{key: 1.0 for key in flag_keys_out}}
   return wrap_model_state(dynamics_state,
                           static_forcing,
                           tracer_state)

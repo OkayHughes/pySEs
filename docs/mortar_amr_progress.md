@@ -411,10 +411,10 @@ Why the refined program was so large:
 3. The mortar projection is about 4× the conforming DSS (275 ops against 67) and is called more
    often (412 call sites in the HOMME NH step against 164).
 
-The fix: on mortar grids the tracer sub-cycle is a `scan` (`_one_tracer_subcycle` holds the body;
-the conforming path calls the same function in the original Python loop, so its program is
-unchanged). The incoming tracer state is re-wrapped with `wrap_tracers` first, because a sub-cycle
-adds the mixing-ratio convention key and a scan carry must keep its structure. The FCT
+The fix: the tracer sub-cycle is a `scan` (`_one_tracer_subcycle` holds the body). It was first
+done on mortar grids only; on request it now applies to conforming grids too. A sub-cycle can add
+or drop the scalar mixing-ratio convention flag, which nothing reads and which is always 1.0, so the
+scan carries the species groups only and the flag keys are re-attached afterwards. The FCT
 defect-correction loop is also a `scan` now; that alone did not fix the abort.
 
 ### Fix 2: a straight-through surrogate for the FCT's switches
@@ -460,6 +460,14 @@ Relative residual `|<w, Jv> − <Jᵀw, v>| / max(|·|, 1)`; for the trajectory,
 **Gate 6 is met on torch, JAX CPU and JAX GPU.** On JAX CPU the step tests now compile and run in
 3 to 6 minutes (the CAM-SE step peaks at 11 GB). The conforming `test_step_gradients.py` step tests
 still pass on JAX CPU.
+
+With the scan on conforming grids as well, the conforming programs shrink too: CAM-SE step 154k →
+29k inlined ops, its JVP 228k → 43k, the 2-step `grad` 550k → 147k, the HOMME NH step 89k → 15k.
+Regression on the final code (`--exclude-slow`): NumPy 381 passed, 96 skipped (the NumPy scan is a
+Python loop, so the conforming arithmetic is unchanged); torch 470 passed, 7 skipped; JAX, one file
+per process, every file passes except that `test_step_gradients.py` in one process still fails its
+last two tests with the pre-existing `Failed to materialize symbols`. Each of its 8 tests passes in
+its own process; `test_cam_se_trajectory_checkpoint_equivalent` now takes 6 min instead of 20.
 
 Regression after both fixes: `run_test_matrix.py numpy --exclude-slow` gives 381 passed, 96 skipped
 (the new test files add the extra passes and skips). The mortar forward-model tests
@@ -856,8 +864,8 @@ regression. Every mortar test passes on JAX.
     Inductor CPU miscompiles. On NumPy and JAX it is jitted as before.
 20. **`minmax_scalar`'s surrogate weights are per pair on mortar grids** (Phase 6). The
     conforming form assumes coincident copies, and it gave 0 / 0 across hanging edges.
-21. **The tracer sub-cycle is a `scan` on mortar grids** (Phase 6), so the step compiles. The
-    conforming path keeps its Python loop and its program. The tracer state is re-wrapped before the
-    scan so that its structure is fixed.
+21. **The tracer sub-cycle is a `scan`, on all grids** (Phase 6), so the step compiles. This changes
+    the conforming JAX program (roundoff-level differences are possible there; NumPy is unchanged).
+    The scalar mixing-ratio flag is kept out of the scan carry.
 22. **`limiter_tau` also covers the mortar FCT's switches** (Phase 6). The value stays bitwise exact;
     the surrogate follows the element limiter's rules (`docs/limiter_surrogate.md` section 8).
