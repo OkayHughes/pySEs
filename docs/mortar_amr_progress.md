@@ -786,6 +786,11 @@ None of the failing tests build a mortar grid, and the abort reproduces on `ad-h
 read this as a pre-existing XLA CPU problem with many compilations in one process, not a mortar
 regression. Every mortar test passes on JAX.
 
+**Update (Phase 6).** With the tracer sub-cycle scanned on all grids, the conforming programs are
+about a fifth of their former size, and with a `jax.clear_caches()` fixture after each test,
+`test_step_gradients.py` passes in one JAX process (8 passed, 33 min on a Derecho CPU node). Every
+other fast-test file passes on JAX in its own process.
+
 ## Deviations from the plan
 
 1. **Hanging edges are found geometrically, not by integer intervals mapped through

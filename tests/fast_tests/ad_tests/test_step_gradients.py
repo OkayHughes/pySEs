@@ -49,6 +49,19 @@ pytestmark = pytest.mark.skipif(_be.wrapper_type not in ("jax", "torch"),
                                 reason="backend has no AD support")
 
 
+@pytest.fixture(autouse=True)
+def _release_xla_executables():
+  """
+  Drop compiled executables after each test on JAX. After several large compiles in one
+  process, XLA's CPU JIT fails with "Failed to materialize symbols", although every test passes
+  on its own (``docs/mortar_amr_progress.md``, Backends).
+  """
+  yield
+  if _be.wrapper_type == "jax":
+    import jax
+    jax.clear_caches()
+
+
 @pytest.fixture(scope="module")
 def cam_case():
   return _build_case()
