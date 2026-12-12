@@ -4,7 +4,7 @@ from .bilinear_utils import eval_bilinear_mapping, eval_bilinear_jacobian
 from .mesh_definitions import TOP_EDGE, LEFT_EDGE, RIGHT_EDGE, BOTTOM_EDGE, FORWARDS, MAX_VERT_DEGREE_UNSTRUCTURED
 from .spectral import init_spectral
 from ..operations_2d.horizontal_grid import init_spectral_element_grid, smooth_tensor, shard_grid
-from .spherical_coord_utils import unit_sphere_to_cart_coords_jacobian
+from .spherical_coord_utils import unit_sphere_east_north_basis
 _be = _get_backend()
 DEBUG = _be.debug
 use_wrapper = _be.use_wrapper
@@ -455,7 +455,7 @@ def metric_terms_to_grid(gll_latlon,
 
   mass_mat = metdet.copy() * (spectrals["gll_weights"][np.newaxis, :, np.newaxis] *
                               spectrals["gll_weights"][np.newaxis, np.newaxis, :])
-  physical_coords_to_cartesian = unit_sphere_to_cart_coords_jacobian(gll_latlon)
+  physical_coords_to_cartesian = unit_sphere_east_north_basis(gll_latlon)
 
   for local_face_idx in vert_redundancy_gll.keys():
     for local_i, local_j in vert_redundancy_gll[local_face_idx].keys():

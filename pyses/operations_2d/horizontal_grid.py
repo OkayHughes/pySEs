@@ -111,8 +111,9 @@ def init_spectral_element_grid(latlon,
       Inverse Jacobian mapping from physical to reference-element
       contravariant components.
   physical_coords_to_cartesian : `Array[tuple[elem_idx, gll_idx, gll_idx, xyz], Float]`
-      Jacobian mapping physical velocity components to 3-D Cartesian
-      velocity components.
+      Map from physical wind components (east, north) to the 3-D Cartesian velocity:
+      orthonormal columns, so its transpose takes a Cartesian vector back to its tangent
+      components.
   rmetdet : `Array[tuple[elem_idx, gll_idx, gll_idx], Float]`
       Reciprocal of the metric determinant at each GLL node.
   metdet : `Array[tuple[elem_idx, gll_idx, gll_idx], Float]`

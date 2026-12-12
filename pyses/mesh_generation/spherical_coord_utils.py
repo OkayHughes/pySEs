@@ -48,11 +48,13 @@ def cart_to_unit_sphere_coords(xyz):
 
 def unit_sphere_to_cart_coords_jacobian(latlon):
   """
-  Compute the Jacobian mapping spherical velocity components to Cartesian.
+  Compute the Jacobian of the map from (lat, lon) to the unit sphere in Cartesian space.
 
-  Returns ``∂(x,y,z) / ∂(lat,lon)`` at each GLL node, i.e. the
-  3×2 matrix that converts a physical ``(u_lat, u_lon)`` wind vector
-  to the corresponding 3-D Cartesian velocity.
+  Returns ``∂(x,y,z) / ∂(lat,lon)`` at each GLL node. Its columns are the coordinate basis
+  vectors ``∂/∂lat`` (unit north) and ``∂/∂lon`` (``cos(lat)`` times unit east), so it converts
+  *coordinate rates* ``(dlat/dt, dlon/dt)`` to a Cartesian velocity on the unit sphere. It is not
+  the map for a physical wind ``(u, v)``, whose components are taken in the orthonormal east and
+  north directions (``u = cos(lat) dlon/dt``): use :func:`unit_sphere_east_north_basis` for that.
 
   Parameters
   ----------
@@ -74,6 +76,37 @@ def unit_sphere_to_cart_coords_jacobian(latlon):
   unit_sphere_to_sph_coords_jacobian[:, :, :, 2, 0] = np.cos(lat)
   unit_sphere_to_sph_coords_jacobian[:, :, :, 2, 1] = 0.0
   return unit_sphere_to_sph_coords_jacobian
+
+
+def unit_sphere_east_north_basis(latlon):
+  """
+  Unit east and north vectors: the map from a physical wind ``(u, v)`` to its Cartesian velocity.
+
+  The columns are orthonormal, in the order of the wind's components (east, then north), so the
+  transpose is the inverse on tangent vectors: ``B^T (B w) = w``, and ``B^T c`` is the tangent
+  part of a Cartesian vector ``c``. This is ``unit_sphere_to_cart_coords_jacobian`` with its
+  columns swapped and the ``lon`` column divided by ``cos(lat)``; written out, it is also defined
+  at the poles (with the longitude the node was given).
+
+  Parameters
+  ----------
+  latlon : Array[tuple[elem_idx, gll_idx, gll_idx, 2], Float]
+      Spherical coordinates ``(latitude, longitude)`` in radians.
+
+  Returns
+  -------
+  basis : Array[tuple[elem_idx, gll_idx, gll_idx, 3, 2], Float]
+      ``basis[..., :, 0]`` is unit east, ``basis[..., :, 1]`` unit north.
+  """
+  lat = latlon[..., 0]
+  lon = latlon[..., 1]
+  basis = np.zeros((*lat.shape, 3, 2))
+  basis[..., 0, 0] = -np.sin(lon)
+  basis[..., 1, 0] = np.cos(lon)
+  basis[..., 0, 1] = -np.sin(lat) * np.cos(lon)
+  basis[..., 1, 1] = -np.sin(lat) * np.sin(lon)
+  basis[..., 2, 1] = np.cos(lat)
+  return basis
 
 
 def cart_to_unit_sphere_coords_jacobian(xyz):

@@ -874,3 +874,24 @@ other fast-test file passes on JAX in its own process.
     The scalar mixing-ratio flag is kept out of the scan carry.
 22. **`limiter_tau` also covers the mortar FCT's switches** (Phase 6). The value stays bitwise exact;
     the surrogate follows the element limiter's rules (`docs/limiter_surrogate.md` section 8).
+
+<!-- cherry-picked from amr-phase7 -->
+## Hyperviscosity: the east/north frame
+
+`grid["physical_to_cartesian"]` was the coordinate Jacobian `d xyz / d(lat, lon)`: columns (north,
+cos(lat) east), in (lat, lon) order. The tensor hyperviscosity applied it to the physical wind (east,
+north) and used its transpose as the inverse. Three errors: the components were swapped (a pointwise
+reflection, which does not commute with the vector Laplacian), the east component was scaled by
+cos(lat), and `M^T M = diag(1, cos^2 lat)`, so the round trip was not the identity. The Jacobian
+converts coordinate rates (d lat/dt, d lon/dt), not physical components. It is now the orthonormal
+east/north basis (`unit_sphere_east_north_basis`); planar grids already used the identity.
+
+e-folding times at ne30, nu = 1e15, no tensor (vector Laplacian / new basis / old matrix): zonal jet
+1.8e5 / 1.8e5 / 1.8e5; solid body about x 4.8e6 / 4.8e6 / 875; Rossby-Haurwitz R = 4 4.64e4 / 4.64e4
+/ 4.38e4; wavenumber-12 v 481 / 481 / 885; grid noise 0.0295 / 0.0295 / 0.0388. The old operator was
+still negative semidefinite (no energy injection), and zonal flow was unaffected: JW06 ne30 t(0.1)
+went from 8.12 to 8.18 (uniform) and 7.60 to 7.65 (random).
+
+`test_tensor_path_vector_laplacian`: `B^T B = I` to 1e-14 (old: 0.995); curl Y_2^1 and solid-body
+eigenvalues below 2e-2 relative (fails on the old matrix). 29 passed on numpy, torch and JAX CPU
+(hyperviscosity, coordinate utils, SE grid, 2-D hyperviscosity).

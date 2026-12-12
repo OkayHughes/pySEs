@@ -153,6 +153,37 @@ def test_basic_operators():
   assert jnp.max(jnp.abs(lap_vector_cont.squeeze() - (analytic_result.squeeze()))) < .05
 
 
+def test_tensor_path_vector_laplacian():
+  """
+  The tensor configuration diffuses the wind through its Cartesian components. Without the tensor
+  (the second harmonic pass), that is the vector Laplacian: the curl-form harmonic is an
+  eigenfunction, and so is solid-body rotation about an equatorial axis (eigenvalue -2 / a^2). The
+  map to Cartesian must be orthonormal and in the wind's component order; the coordinate Jacobian
+  of (lat, lon), used before 2026-12-11, missed the second case by a factor of about 1e3.
+  """
+  npt, nx = 4, 7
+  model = models.cam_se
+  physics_config = init_physics_config(model, radius_earth=2.0)
+  a = physics_config["radius_earth"]
+  h_grid, dims = init_quasi_uniform_grid_elem_local(nx, npt)
+  B = h_grid["physical_to_cartesian"]
+  BtB = jnp.einsum("...ki,...kj->...ij", B, B)
+  assert jnp.max(jnp.abs(BtB - jnp.eye(2))) < 1e-14
+  eigval, _, curl_Ymn_vec = analytic_sph_harm(h_grid, physics_config)
+  lat, lon = h_grid["physical_coords"][..., 0], h_grid["physical_coords"][..., 1]
+  # rotation about x: omega x r, in east and north components
+  solid = jnp.stack((-jnp.sin(lat) * jnp.cos(lon), jnp.sin(lon)), axis=-1)
+  diffusion_config = {"tensor_hypervis": 1.0, "nu": 1.0, "nu_phi": 1.0, "nu_d_mass": 1.0}
+  for vec, lam in ((curl_Ymn_vec, eigval), (solid, -2.0 / a**2)):
+    u = vec[:, :, :, jnp.newaxis, :]
+    zero = jnp.zeros_like(u[..., 0])
+    dyn = wrap_dynamics(u, zero, zero + 1.0, model)
+    lap = eval_hypervis_harmonic(dyn, h_grid, physics_config, diffusion_config, model, apply_nu=False)
+    lap = jnp.stack([project_scalar_3d(lap["horizontal_wind"][..., i], h_grid, dims) for i in range(2)], axis=-1)
+    err = jnp.max(jnp.abs(lap - lam * u)) / jnp.max(jnp.abs(lam * u))
+    assert err < 2e-2, err
+
+
 def test_quasi_uniform():
   npt = 4
   nx = 7
