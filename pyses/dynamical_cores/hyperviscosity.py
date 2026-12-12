@@ -94,7 +94,8 @@ def eval_hypervis_harmonic(dynamics,
   Evaluate one biharmonic (del^2) pass of hyperviscosity on a 3-D dynamics state.
 
   Used as the inner routine for the full fourth-order biharmonic operator:
-  ``eval_hypervis_terms`` calls this twice (with and without ``apply_nu``).
+  ``eval_hypervis_terms`` calls this twice (with and without ``apply_nu``). With tensor
+  hyperviscosity the ``apply_nu`` pass is the tensor pass, and it is the second.
 
   Parameters
   ----------
@@ -533,7 +534,16 @@ def eval_hypervis_terms(dynamics,
                                  model,
                                  phi_i=phi_i_pert,
                                  w_i=w_i)
-  for apply_nu in [True, False]:
+  # The pass with the coefficients is the tensor pass, and it must come last, as in HOMME
+  # (``biharmonic_wk_dp3d``, then ``laplace_sphere_wk(..., var_coef=.true.)``): ``P L_V P L f``, whose
+  # outer ``div(V grad .)`` differentiates V once. Before 2026-12-11 it came first, ``P L P L_V f``, and
+  # the outer Laplacian differentiated V twice: on a smooth state such as a balanced jet, the
+  # variation of V across each element and each cube face forced the flow. Measured on a zonal jet
+  # at ne30 (wind components, unit sphere): the tendency was 99.6% non-zonal, and its non-zonal part
+  # is 41x smaller with the tensor last. The scalar coefficient commutes, so the quasi-uniform
+  # configuration keeps its order (bitwise as before).
+  pass_order = [False, True] if "tensor_hypervis" in diffusion_config.keys() else [True, False]
+  for apply_nu in pass_order:
     hypervis_state = eval_hypervis_harmonic(hypervis_state,
                                             h_grid,
                                             physics_config,

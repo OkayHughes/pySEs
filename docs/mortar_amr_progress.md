@@ -895,3 +895,34 @@ went from 8.12 to 8.18 (uniform) and 7.60 to 7.65 (random).
 `test_tensor_path_vector_laplacian`: `B^T B = I` to 1e-14 (old: 0.995); curl Y_2^1 and solid-body
 eigenvalues below 2e-2 relative (fails on the old matrix). 29 passed on numpy, torch and JAX CPU
 (hyperviscosity, coordinate utils, SE grid, 2-D hyperviscosity).
+
+## Hyperviscosity: the tensor pass last
+
+`eval_hypervis_terms` computed `P L P L_V` (tensor pass first), so the outer Laplacian
+differentiated the tensor and gradients of V forced the flow. HOMME computes `P L_V P L`: plain pass
+first, tensor last, as `eval_tensor_hypervis_eigenvalue` already assumed. Both passes and the tracer
+operator (`calc_hypervis_tend_tracer`, which mirrors the layer-mass operator for `q = 1`) now use
+that order. Configs without the tensor are bit-for-bit.
+
+Zonal jet, ne30, tensor tendency: rms 5.75 before (5.73 non-zonal), 0.287 after (0.139 non-zonal).
+
+JW06 ne30 HOMME, default tensor hyperviscosity, eddy ps error (hPa) at days 5 / 10 / 12, t(0.1):
+
+| Code | Mesh | Day 5 | Day 10 | Day 12 | t(0.1) |
+|---|---|---|---|---|---|
+| old | uniform | 1.3e-2 | 0.33 | 1.22 | 8.12 |
+| old | random | 2.05e-2 | | | 7.60 |
+| both fixes | uniform | 5.2e-4 | 1.0e-2 | 3.9e-2 | 13.33 |
+| both fixes | random | 6.3e-4 | 1.34e-2 | 5.4e-2 | > 12 |
+| both fixes | frozen first mesh | 5.75e-4 | 1.0e-2 | 4.0e-2 | > 12 |
+| no hyperviscosity | uniform / random / frozen | | | | 19.06 / 18.01 / 9.44 |
+
+The fix gains about 5 days (the 41-fold drop in forcing is worth 5.7 at 0.65 e-folds a day), but the
+tensor still costs about 5.7 days against none: the coefficient design is still needed. With it the
+fixed-mesh edge instability is controlled, and refinement costs under a day.
+
+Tests: hyperviscosity, tracer and time-stepping tests pass on numpy and JAX GPU. Full fast suite on
+JAX GPU with both fixes: shard 0 209 passed, 10 skipped; shards 1 and 2 hit the walltime with no
+failure. `test_value_is_exact_bitwise[active]` once differed by 5 ulp (accepted: 4) with the frame fix
+alone; six repeats, three on the committed code and three with both fixes, all pass, with 39 to 119
+of 2016 entries differing from run to run: GPU scatter nondeterminism, not the fixes.

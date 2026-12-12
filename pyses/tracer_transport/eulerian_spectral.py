@@ -249,9 +249,9 @@ def calc_hypervis_tend_tracer(tracer_mass, d_mass, d_mass_scale, grid, dims, dt,
   As in HOMME's ``euler_step``, the operand is the mixing ratio times a layer
   mass scale, ``q * d_mass_scale``, so a constant mixing ratio is diffused
   exactly like ``d_mass_scale``. The operator matches the one the dynamics
-  applies to the layer mass (tensor Laplacian first, projection between the
-  passes), so for ``q = 1`` the tendency is the dynamics' layer-mass
-  hyperviscosity, unprojected. The second return value is that ``q = 1``
+  applies to the layer mass (plain Laplacian, projection, then the tensor
+  Laplacian, as in HOMME), so for ``q = 1`` the tendency is the dynamics'
+  layer-mass hyperviscosity, unprojected. The second return value is that ``q = 1``
   tendency, for the limiter's layer mass.
 
   Parameters
@@ -283,9 +283,10 @@ def calc_hypervis_tend_tracer(tracer_mass, d_mass, d_mass_scale, grid, dims, dt,
   apply_tensor = "tensor_hypervis" in diffusion_config.keys()
 
   def biharmonic(operand):
-    harmonic = scalar_harmonic_3d(operand, grid, physics_config, apply_tensor=apply_tensor)
+    harmonic = scalar_harmonic_3d(operand, grid, physics_config)
     harmonic = project_tracer_3d(harmonic, grid, dims)
-    return -diffusion_config["nu_tracer"] * dt * scalar_harmonic_3d(harmonic, grid, physics_config)
+    return -diffusion_config["nu_tracer"] * dt * scalar_harmonic_3d(harmonic, grid, physics_config,
+                                                                     apply_tensor=apply_tensor)
 
   # vmap over the leading tracer axis (d_mass_scale, grid and coefficients are shared)
   tracer_tend = _be.vmap(lambda m: biharmonic(m / d_mass * d_mass_scale))(tracer_mass)
